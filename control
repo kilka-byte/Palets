@@ -1,8 +1,8 @@
-Package: com.ilka.edgepanel
-Name: EdgePanel
-Version: 1.0.0
-Architecture: iphoneos-arm
-Description: Edge panel for iPhone
+Package: com.ilka.palets
+Name: Palets
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Edge app panel with glass Split View and floating windows
 Maintainer: ilka
 Author: ilka
 Section: Tweaks
