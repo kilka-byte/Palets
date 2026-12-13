@@ -1,12 +1,13 @@
-// EdgePanel: боковая панель приложений. iOS 15.0 – 26.x, rootless, Theos.
-// Настройки (домен com.ilya.edgepanel) описываются в edgepanelprefs/Resources/Root.plist.
-// Аварийное отключение: файл EP_OFF_FILE (создаётся сам после 3 неудачных стартов).
+// Palets: боковая панель приложений с оконным менеджером. iOS 15.0 – 26.x, rootless, Theos.
+// Настройки (домен com.ilka.palets) описываются в paletsprefs/Resources/Root.plist.
+// Аварийное отключение: файл PL_OFF_FILE (создаётся сам после 3 неудачных стартов).
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <notify.h>
 #import <rootless.h> // ROOT_PATH_NS: префикс джейлбрейка без жёстко вшитого /var/jb
+#import "PLWindowManager.h" // оконный менеджер: Drag & Drop, Split View, разделитель
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -14,47 +15,49 @@
 #pragma mark - Константы
 
 // Файлы защиты лежат в /var/mobile (раздел данных), а не внутри jbroot, поэтому без ROOT_PATH
-#define EP_OFF_FILE "/var/mobile/Library/Caches/ep_off"
-#define EP_GUARD_FILE "/var/mobile/Library/Caches/ep_loading"
-#define EP_SUITE @"com.ilya.edgepanel"
-#define EP_NOTIFY "com.ilya.edgepanel/prefschanged"
-#define EP_LEVEL (UIWindowLevelNormal + 100) // ниже статус-бара и баннеров
+#define PL_OFF_FILE "/var/mobile/Library/Caches/pl_off"
+#define PL_GUARD_FILE "/var/mobile/Library/Caches/pl_loading"
+#define PL_SUITE @"com.ilka.palets"
+#define PL_NOTIFY "com.ilka.palets/prefschanged"
+#define PL_LEVEL (UIWindowLevelNormal + 100) // ниже статус-бара и баннеров
 
 // Защита от бутлупа
-static const int     kEPMaxFails      = 3;
-static const int64_t kEPGuardSeconds  = 20; // сколько SpringBoard должен прожить, чтобы старт считался удачным
+static const int     kPLMaxFails      = 3;
+static const int64_t kPLGuardSeconds  = 20; // сколько SpringBoard должен прожить, чтобы старт считался удачным
 
 // Геометрия: все размеры в одном месте вместо чисел по коду
-static const CGFloat kEPHitWidth      = 24;   // зона касания у кромки
-static const CGFloat kEPHitPadding    = 12;   // запас зоны касания сверху и снизу от полоски
-static const CGFloat kEPCapInset      = 2;    // отступ полоски от кромки
-static const CGFloat kEPSafeGap       = 8;    // минимальный зазор полоски до Safe Area
-static const CGFloat kEPPanelWidth    = 86;
-static const CGFloat kEPPanelWidthBig = 96;   // режим крупных иконок
-static const CGFloat kEPPanelMargin   = 12;
-static const CGFloat kEPPanelTop      = 10;
-static const CGFloat kEPPanelBar      = 52;   // высота нижних кнопок
-static const CGFloat kEPRowHeight     = 80;   // ячейка 74 + интервал 6
-static const CGFloat kEPRowHeightBig  = 70;   // ячейка 64 + интервал 6, без подписи
-static const CGFloat kEPPeek          = 16;   // сдвиг полоски за край перед «выездом»
-static const CGFloat kEPCardMaxHeight = 560;
-static const CGFloat kEPCardSide      = 16;
-static const CGFloat kEPCorner        = 24;
-static const CGFloat kEPOpenSlide     = 60;
-static const CGFloat kEPCardSlide     = 70;
+static const CGFloat kPLHitWidth      = 24;   // зона касания у кромки
+static const CGFloat kPLHitPadding    = 12;   // запас зоны касания сверху и снизу от полоски
+static const CGFloat kPLCapInset      = 2;    // отступ полоски от кромки
+static const CGFloat kPLSafeGap       = 8;    // минимальный зазор полоски до Safe Area
+static const CGFloat kPLPanelWidth    = 86;
+static const CGFloat kPLPanelWidthBig = 96;   // режим крупных иконок
+static const CGFloat kPLPanelMargin   = 12;
+static const CGFloat kPLPanelTop      = 10;
+static const CGFloat kPLPanelBar      = 52;   // высота нижних кнопок
+static const CGFloat kPLRowHeight     = 80;   // ячейка 74 + интервал 6
+static const CGFloat kPLRowHeightBig  = 70;   // ячейка 64 + интервал 6, без подписи
+static const CGFloat kPLPeek          = 16;   // сдвиг полоски за край перед «выездом»
+static const CGFloat kPLCardMaxHeight = 560;
+static const CGFloat kPLCardSide      = 16;
+static const CGFloat kPLCorner        = 24;
+static const CGFloat kPLOpenSlide     = 60;
+static const CGFloat kPLCardSlide     = 70;
 
 // Жесты
-static const CGFloat kEPOpenSwipe     = 10;
-static const CGFloat kEPLargeHomeIcon = 66;   // обычные значки iPhone не шире 64 pt
-static const CGFloat kEPCloseSwipe    = 28;
+static const CGFloat kPLOpenSwipe     = 10;
+static const CGFloat kPLLargeHomeIcon = 66;   // обычные значки iPhone не шире 64 pt
+static const CGFloat kPLCloseSwipe    = 28;
+static const CGFloat kPLDragTear      = 24;   // на сколько pt палец должен выйти за границу меню, чтобы иконка «оторвалась»
+static const CGFloat kPLDragIconSize  = 60;   // размер иконки под пальцем до увеличения 1.15
 
 // Тёмный вариант иконки (iOS 15–17): светлые иконки затемняются сильнее тёмных
-static const CGFloat kEPLightIconLuma = 0.6;
-static const CGFloat kEPDimLight      = 0.45;
-static const CGFloat kEPDimDark       = 0.18;
+static const CGFloat kPLLightIconLuma = 0.6;
+static const CGFloat kPLDimLight      = 0.45;
+static const CGFloat kPLDimDark       = 0.18;
 
-typedef NS_ENUM(NSInteger, EPSide)  { EPSideLeft = 0, EPSideRight = 1 };
-typedef NS_ENUM(NSInteger, EPTheme) { EPThemeSystem = 0, EPThemeLight = 1, EPThemeDark = 2, EPThemeSchedule = 3 };
+typedef NS_ENUM(NSInteger, PLSide)  { PLSideLeft = 0, PLSideRight = 1 };
+typedef NS_ENUM(NSInteger, PLTheme) { PLThemeSystem = 0, PLThemeLight = 1, PLThemeDark = 2, PLThemeSchedule = 3 };
 
 #pragma mark - Приватные интерфейсы
 
@@ -81,7 +84,7 @@ typedef NS_ENUM(NSInteger, EPTheme) { EPThemeSystem = 0, EPThemeLight = 1, EPThe
 - (BOOL)launchApplicationWithIdentifier:(NSString *)identifier suspended:(BOOL)suspended;
 @end
 
-@interface UIImage (EPPrivate)
+@interface UIImage (PLPrivate)
 + (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)bundleIdentifier format:(int)format scale:(CGFloat)scale;
 @end
 
@@ -99,7 +102,7 @@ static BOOL gSystemTheme;               // тема «Как в системе»
 static __weak UIWindow *gPrevKey;       // ключевое окно SpringBoard до открытия клавиатуры
 
 // NSCache сам освобождает память под давлением; лимит ограничивает пик на устройствах с 4 ГБ
-static NSCache *EPIcons(void) {
+static NSCache *PLIcons(void) {
     static NSCache *cache;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 45; });
@@ -109,7 +112,7 @@ static NSCache *EPIcons(void) {
 #pragma mark - Утилиты
 
 // Разбор списка bundle id из настроек (допускаются запятые, пробелы, переводы строк)
-static NSArray *EPSplit(NSString *s) {
+static NSArray *PLSplit(NSString *s) {
     NSMutableArray *a = [NSMutableArray array];
     for (NSString *p in [s componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", \n;"]])
         if (p.length) [a addObject:p];
@@ -117,12 +120,12 @@ static NSArray *EPSplit(NSString *s) {
 }
 
 // Генератор создаётся по событию: в покое Taptic Engine не удерживается
-static void EPHaptic(UIImpactFeedbackStyle style) {
+static void PLHaptic(UIImpactFeedbackStyle style) {
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:style] impactOccurred];
 }
 
 // Код .lproj для языка системы: у китайского и португальского он не равен префиксу
-static NSString *EPLangCode(NSString *lang) {
+static NSString *PLLangCode(NSString *lang) {
     NSArray<NSString *> *p = [lang componentsSeparatedByString:@"-"];
     NSString *base = p.firstObject;
     if ([base isEqualToString:@"pt"]) return @"pt-BR";
@@ -133,14 +136,14 @@ static NSString *EPLangCode(NSString *lang) {
 }
 
 // Локализация из бандла настроек. Язык выбираем сами: SpringBoard не обязан поддерживать be/kk
-static NSString *EPLoc(NSString *key, NSString *def) {
+static NSString *PLLoc(NSString *key, NSString *def) {
     static NSBundle *strings;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSBundle *base = [NSBundle bundleWithPath:ROOT_PATH_NS(@"/Library/PreferenceBundles/EdgePanelPrefs.bundle")];
+        NSBundle *base = [NSBundle bundleWithPath:ROOT_PATH_NS(@"/Library/PreferenceBundles/PaletsPrefs.bundle")];
         NSString *code = @"en"; // английский — база
         for (NSString *lang in NSLocale.preferredLanguages) {
-            NSString *c = EPLangCode(lang);
+            NSString *c = PLLangCode(lang);
             if ([base.localizations containsObject:c] || [c isEqualToString:@"en"]) { code = c; break; }
         }
         NSString *path = [base pathForResource:code ofType:@"lproj"];
@@ -150,7 +153,7 @@ static NSString *EPLoc(NSString *key, NSString *def) {
 }
 
 // "HH:mm" -> минуты от полуночи; при мусоре в настройке берём значение по умолчанию
-static NSInteger EPMinutes(NSString *s, NSInteger fallback) {
+static NSInteger PLMinutes(NSString *s, NSInteger fallback) {
     NSArray<NSString *> *p = [s componentsSeparatedByString:@":"];
     if (p.count != 2 || !p[0].length || !p[1].length) return fallback;
     NSInteger h = p[0].integerValue, m = p[1].integerValue;
@@ -158,8 +161,8 @@ static NSInteger EPMinutes(NSString *s, NSInteger fallback) {
 }
 
 // Расписание вычисляется по запросу: ни таймеров, ни расхода батареи
-static BOOL EPIsDarkBySchedule(NSString *start, NSString *end) {
-    NSInteger from = EPMinutes(start, 21 * 60), to = EPMinutes(end, 7 * 60);
+static BOOL PLIsDarkBySchedule(NSString *start, NSString *end) {
+    NSInteger from = PLMinutes(start, 21 * 60), to = PLMinutes(end, 7 * 60);
     NSDateComponents *c = [NSCalendar.currentCalendar components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:NSDate.date];
     NSInteger now = c.hour * 60 + c.minute;
     if (from <= to) return now >= from && now < to; // интервал внутри суток (равные значения = всегда светлая)
@@ -169,13 +172,13 @@ static BOOL EPIsDarkBySchedule(NSString *start, NSString *end) {
 #pragma mark - Материалы (blur / Liquid Glass)
 
 // Класс берётся в рантайме, поэтому SDK 26 для сборки не нужен
-static Class EPGlassClass(void) {
+static Class PLGlassClass(void) {
     if (@available(iOS 26.0, *)) return NSClassFromString(@"UIGlassEffect");
     return Nil;
 }
 
-static UIVisualEffect *EPGlassEffect(void) {
-    Class cls = EPGlassClass();
+static UIVisualEffect *PLGlassEffect(void) {
+    Class cls = PLGlassClass();
     if (cls) {
         SEL make = NSSelectorFromString(@"effectWithStyle:"); // 0 = regular
         if ([cls respondsToSelector:make]) return ((id (*)(id, SEL, NSInteger))objc_msgSend)(cls, make, 0);
@@ -189,8 +192,8 @@ static UIVisualEffect *EPGlassEffect(void) {
 }
 
 // Блик по контуру. CGColor не следует за темой сам, поэтому цвет разрешается явно
-static void EPRim(UIView *v) {
-    if (EPGlassClass()) return; // у Liquid Glass блик свой
+static void PLRim(UIView *v) {
+    if (PLGlassClass()) return; // у Liquid Glass блик свой
     UIColor *rim = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
         return [UIColor colorWithWhite:1 alpha:t.userInterfaceStyle == UIUserInterfaceStyleDark ? 0.16 : 0.28];
     }];
@@ -199,8 +202,8 @@ static void EPRim(UIView *v) {
 }
 
 // Форма материала. Стекло игнорирует layer.cornerRadius, ему нужен cornerConfiguration
-static void EPStyle(UIVisualEffectView *v, CGFloat r) {
-    if (EPGlassClass()) {
+static void PLStyle(UIVisualEffectView *v, CGFloat r) {
+    if (PLGlassClass()) {
         Class radiusCls = NSClassFromString(@"UICornerRadius"), confCls = NSClassFromString(@"UICornerConfiguration");
         SEL fixed = NSSelectorFromString(@"fixedRadius:"), uniform = NSSelectorFromString(@"configurationWithUniformRadius:");
         SEL set = NSSelectorFromString(@"setCornerConfiguration:");
@@ -215,13 +218,13 @@ static void EPStyle(UIVisualEffectView *v, CGFloat r) {
     v.layer.cornerRadius = r;
     v.layer.cornerCurve = kCACornerCurveContinuous;
     v.layer.borderWidth = 0.5;
-    EPRim(v);
+    PLRim(v);
 }
 
 // Apple не рекомендует анимировать alpha у стекла: вместо этого анимируется сам effect
-static void EPSetShown(UIVisualEffectView *v, BOOL shown) {
-    if (EPGlassClass()) {
-        v.effect = shown ? EPGlassEffect() : nil;
+static void PLSetShown(UIVisualEffectView *v, BOOL shown) {
+    if (PLGlassClass()) {
+        v.effect = shown ? PLGlassEffect() : nil;
         v.contentView.alpha = shown ? 1 : 0;
     } else {
         v.alpha = shown ? 1 : 0;
@@ -231,11 +234,11 @@ static void EPSetShown(UIVisualEffectView *v, BOOL shown) {
 #pragma mark - Материал с внешней тенью
 
 // Сам blur обрезается (clipsToBounds), поэтому тень — соседний вью, повторяющий все изменения
-@interface EPGlassView : UIVisualEffectView
+@interface PLGlassView : UIVisualEffectView
 @end
 
 // Плавное изменение контура внутри UIView-анимации: сами пути UIKit не анимирует
-static void EPSetPath(CALayer *layer, NSString *key, CGPathRef path) {
+static void PLSetPath(CALayer *layer, NSString *key, CGPathRef path) {
     id old = [layer valueForKey:key];
     [layer setValue:(__bridge id)path forKey:key];
     NSTimeInterval duration = UIView.inheritedAnimationDuration;
@@ -247,10 +250,10 @@ static void EPSetPath(CALayer *layer, NSString *key, CGPathRef path) {
     [layer addAnimation:a forKey:key];
 }
 
-@implementation EPGlassView { UIView *_shadow; CAShapeLayer *_cutout; CGRect _pathBounds; }
+@implementation PLGlassView { UIView *_shadow; CAShapeLayer *_cutout; CGRect _pathBounds; }
 - (void)didMoveToSuperview {
     [super didMoveToSuperview];
-    if (!self.superview || _shadow || EPGlassClass()) return; // у Liquid Glass тень своя
+    if (!self.superview || _shadow || PLGlassClass()) return; // у Liquid Glass тень своя
     _shadow = [UIView new];
     _shadow.userInteractionEnabled = NO;
     _shadow.layer.shadowColor = UIColor.blackColor.CGColor;
@@ -264,7 +267,7 @@ static void EPSetPath(CALayer *layer, NSString *key, CGPathRef path) {
     _pathBounds = CGRectNull;
     UIView *lowest = self; // все тени лежат под всеми стёклами
     for (UIView *v in self.superview.subviews)
-        if ([v isKindOfClass:EPGlassView.class]) { lowest = v; break; }
+        if ([v isKindOfClass:PLGlassView.class]) { lowest = v; break; }
     [self.superview insertSubview:_shadow belowSubview:lowest];
     [self syncShadow];
 }
@@ -278,11 +281,11 @@ static void EPSetPath(CALayer *layer, NSString *key, CGPathRef path) {
     CGRect b = _shadow.bounds;
     if (CGRectEqualToRect(b, _pathBounds)) return; // путь пересчитывается только при смене размера
     _pathBounds = b;
-    UIBezierPath *shape = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:kEPCorner];
+    UIBezierPath *shape = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:kPLCorner];
     UIBezierPath *outside = [UIBezierPath bezierPathWithRect:CGRectInset(b, -64, -64)];
     [outside appendPath:shape];
-    EPSetPath(_shadow.layer, @"shadowPath", shape.CGPath);
-    EPSetPath(_cutout, @"path", outside.CGPath);
+    PLSetPath(_shadow.layer, @"shadowPath", shape.CGPath);
+    PLSetPath(_cutout, @"path", outside.CGPath);
 }
 - (void)setFrame:(CGRect)frame { [super setFrame:frame]; [self syncShadow]; }
 - (void)setBounds:(CGRect)bounds { [super setBounds:bounds]; [self syncShadow]; }
@@ -300,26 +303,26 @@ static void EPSetPath(CALayer *layer, NSString *key, CGPathRef path) {
 
 #pragma mark - Иконки
 
-static id EPSharedIconController(void) {
+static id PLSharedIconController(void) {
     Class cls = objc_getClass("SBIconController");
     if (![cls respondsToSelector:@selector(sharedInstance)]) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedInstance));
 }
 
 // Безопасный вызов геттера приватного объекта по имени
-static id EPGet(id target, NSString *name) {
+static id PLGet(id target, NSString *name) {
     SEL sel = NSSelectorFromString(name);
     return [target respondsToSelector:sel] ? ((id (*)(id, SEL))objc_msgSend)(target, sel) : nil;
 }
 
 // Модель иконок SpringBoard (nil, если API недоступно)
-static id EPIconModel(void) {
-    id ic = EPSharedIconController();
-    return EPGet(ic, @"model") ?: EPGet(ic, @"iconModel");
+static id PLIconModel(void) {
+    id ic = PLSharedIconController();
+    return PLGet(ic, @"model") ?: PLGet(ic, @"iconModel");
 }
 
 // Приватный селектор с сигнатурой (icon, объект, options): типы проверяются до вызова
-static UIImage *EPStyledIcon(id cache, NSString *name, id icon, id look) {
+static UIImage *PLStyledIcon(id cache, NSString *name, id icon, id look) {
     SEL sel = NSSelectorFromString(name);
     if (!look || ![cache respondsToSelector:sel]) return nil;
     NSMethodSignature *sig = [cache methodSignatureForSelector:sel];
@@ -329,61 +332,61 @@ static UIImage *EPStyledIcon(id cache, NSString *name, id icon, id look) {
 }
 
 // Вид значков рабочего стола (не путать с темой подложки)
-typedef NS_ENUM(NSInteger, EPIconLook) { EPIconLookLight, EPIconLookDark, EPIconLookTinted, EPIconLookOther };
+typedef NS_ENUM(NSInteger, PLIconLook) { PLIconLookLight, PLIconLookDark, PLIconLookTinted, PLIconLookOther };
 
 // Свойство берётся у SBIconController, его iconManager или родительских контроллеров
-static id EPHomeProperty(NSArray<NSString *> *names) {
-    id ic = EPSharedIconController();
+static id PLHomeProperty(NSArray<NSString *> *names) {
+    id ic = PLSharedIconController();
     NSMutableArray *owners = [NSMutableArray array];
     if (ic) [owners addObject:ic];
-    id mgr = EPGet(ic, @"iconManager");
+    id mgr = PLGet(ic, @"iconManager");
     if (mgr) [owners addObject:mgr];
     if ([ic isKindOfClass:UIViewController.class])
         for (UIViewController *p = [(UIViewController *)ic parentViewController]; p; p = p.parentViewController) [owners addObject:p];
     for (id owner in owners)
         for (NSString *name in names) {
-            id value = EPGet(owner, name);
+            id value = PLGet(owner, name);
             if (value) return value;
         }
     return nil;
 }
 
 // appearance — уже разрешённый вид (в т.ч. «Авто ночью»), configuration — настройка пользователя
-static EPIconLook EPHomeLook(id *appearanceOut, UIColor **tintOut) {
-    id look = EPHomeProperty(@[@"effectiveIconImageAppearance", @"currentIconImageAppearance"]);
-    id conf = EPHomeProperty(@[@"effectiveIconImageStyleConfiguration", @"currentIconImageStyleConfiguration"]);
-    id tint = EPGet(look, @"tintColor") ?: EPGet(conf, @"tintColor");
+static PLIconLook PLHomeLook(id *appearanceOut, UIColor **tintOut) {
+    id look = PLHomeProperty(@[@"effectiveIconImageAppearance", @"currentIconImageAppearance"]);
+    id conf = PLHomeProperty(@[@"effectiveIconImageStyleConfiguration", @"currentIconImageStyleConfiguration"]);
+    id tint = PLGet(look, @"tintColor") ?: PLGet(conf, @"tintColor");
     *appearanceOut = look;
     *tintOut = [tint isKindOfClass:UIColor.class] ? tint : nil;
     NSString *name = look ? NSStringFromClass([look class]) : (conf ? NSStringFromClass([conf class]) : @"");
-    if ([name containsString:@"Tinted"]) return EPIconLookTinted;
-    if ([name containsString:@"Clear"]) return EPIconLookOther;
-    if ([name containsString:@"WithLightIcons"]) return EPIconLookLight;
+    if ([name containsString:@"Tinted"]) return PLIconLookTinted;
+    if ([name containsString:@"Clear"]) return PLIconLookOther;
+    if ([name containsString:@"WithLightIcons"]) return PLIconLookLight;
     if (!look && [name containsString:@"Automatic"])
-        return UIScreen.mainScreen.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? EPIconLookDark : EPIconLookLight;
-    if ([name containsString:@"Dark"]) return EPIconLookDark;
-    return EPIconLookLight; // неизвестно = светлые (заводской вид), тема подложки не влияет
+        return UIScreen.mainScreen.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? PLIconLookDark : PLIconLookLight;
+    if ([name containsString:@"Dark"]) return PLIconLookDark;
+    return PLIconLookLight; // неизвестно = светлые (заводской вид), тема подложки не влияет
 }
 
 // iOS 18+: картинка из кэша рабочего стола строго в его конфигурации
-static UIImage *EPHomeScreenIcon(NSString *bid, EPIconLook look, id appearance, UIColor *tint, UITraitCollection *tc) {
-    id model = EPIconModel();
+static UIImage *PLHomeScreenIcon(NSString *bid, PLIconLook look, id appearance, UIColor *tint, UITraitCollection *tc) {
+    id model = PLIconModel();
     SEL get = NSSelectorFromString(@"applicationIconForBundleIdentifier:");
     if (![model respondsToSelector:get]) return nil;
     id icon = ((id (*)(id, SEL, id))objc_msgSend)(model, get, bid);
     if (!icon) return nil;
-    id ic = EPSharedIconController();
-    id mgr = EPGet(ic, @"iconManager");
+    id ic = PLSharedIconController();
+    id mgr = PLGet(ic, @"iconManager");
     NSMutableArray *caches = [NSMutableArray array];
-    id c = EPGet(ic, @"homescreenIconImageCache"); if (c) [caches addObject:c];
-    c = EPGet(mgr, @"iconImageCache"); if (c) [caches addObject:c];
-    c = EPGet(ic, @"tableUIIconImageCache"); if (c) [caches addObject:c]; // последним: картинки мелкие
+    id c = PLGet(ic, @"homescreenIconImageCache"); if (c) [caches addObject:c];
+    c = PLGet(mgr, @"iconImageCache"); if (c) [caches addObject:c];
+    c = PLGet(ic, @"tableUIIconImageCache"); if (c) [caches addObject:c]; // последним: картинки мелкие
     // imageForIcon: без вида ненадёжен для светлых (и для тонированных, если можем покрасить сами)
-    BOOL plainOK = look == EPIconLookDark || look == EPIconLookOther || (look == EPIconLookTinted && !tint);
+    BOOL plainOK = look == PLIconLookDark || look == PLIconLookOther || (look == PLIconLookTinted && !tint);
     SEL image = NSSelectorFromString(@"imageForIcon:");
     for (id cache in caches) {
-        UIImage *styled = EPStyledIcon(cache, @"imageForIcon:imageAppearance:options:", icon, appearance)
-            ?: EPStyledIcon(cache, @"imageForIcon:compatibleWithTraitCollection:options:", icon, tc);
+        UIImage *styled = PLStyledIcon(cache, @"imageForIcon:imageAppearance:options:", icon, appearance)
+            ?: PLStyledIcon(cache, @"imageForIcon:compatibleWithTraitCollection:options:", icon, tc);
         if (styled) return styled;
         if (!plainOK || ![cache respondsToSelector:image]) continue;
         id result = ((id (*)(id, SEL, id))objc_msgSend)(cache, image, icon);
@@ -393,7 +396,7 @@ static UIImage *EPHomeScreenIcon(NSString *bid, EPIconLook look, id appearance, 
 }
 
 // BOOL-геттер без аргументов или с одним объектом; NO в found, если метода нет
-static BOOL EPBool(id target, NSString *name, id arg, BOOL *found) {
+static BOOL PLBool(id target, NSString *name, id arg, BOOL *found) {
     SEL sel = NSSelectorFromString(name);
     *found = [target respondsToSelector:sel];
     if (!*found) return NO;
@@ -402,29 +405,29 @@ static BOOL EPBool(id target, NSString *name, id arg, BOOL *found) {
 }
 
 // Состояние «солнца» (методы из дампа iOS 18.2): берётся первый доступный источник
-static BOOL EPHomeWallpaperDimmed(void) {
-    id ic = EPSharedIconController(), mgr = EPGet(ic, @"iconManager");
+static BOOL PLHomeWallpaperDimmed(void) {
+    id ic = PLSharedIconController(), mgr = PLGet(ic, @"iconManager");
     BOOL found = NO;
-    BOOL dim = EPBool(mgr, @"currentHomeScreenWallpaperDimState", nil, &found);
+    BOOL dim = PLBool(mgr, @"currentHomeScreenWallpaperDimState", nil, &found);
     if (found) return dim;
-    dim = EPBool(ic, @"isHomeScreenWallpaperDimmedForIconManager:", mgr, &found);
+    dim = PLBool(ic, @"isHomeScreenWallpaperDimmedForIconManager:", mgr, &found);
     if (found) return dim;
     Class cls = objc_getClass("SBWallpaperController");
     if (![cls respondsToSelector:@selector(sharedInstance)]) return NO;
     id wallpaper = ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedInstance));
-    return EPBool(wallpaper, @"homeScreenWallpaperDimming", nil, &found);
+    return PLBool(wallpaper, @"homeScreenWallpaperDimming", nil, &found);
 }
 
 // Тёмная ли подложка рабочего стола («солнце» или тёмные значки)
-static BOOL EPHomeBackdropDark(void) {
-    if (EPHomeWallpaperDimmed()) return YES;
+static BOOL PLHomeBackdropDark(void) {
+    if (PLHomeWallpaperDimmed()) return YES;
     id appearance = nil;
     UIColor *tint = nil;
-    return EPHomeLook(&appearance, &tint) == EPIconLookDark;
+    return PLHomeLook(&appearance, &tint) == PLIconLookDark;
 }
 
 // Программное тонирование: обесцветить, умножить на оттенок, вернуть исходную альфу
-static UIImage *EPTintIcon(UIImage *img, UIColor *tint) {
+static UIImage *PLTintIcon(UIImage *img, UIColor *tint) {
     CGRect r = (CGRect){CGPointZero, img.size};
     return [[[UIGraphicsImageRenderer alloc] initWithSize:r.size] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         [img drawInRect:r];
@@ -435,7 +438,7 @@ static UIImage *EPTintIcon(UIImage *img, UIColor *tint) {
 }
 
 // Средняя яркость: картинка сжимается в 1 пиксель, это дешевле любого фильтра
-static CGFloat EPLuma(UIImage *img) {
+static CGFloat PLLuma(UIImage *img) {
     uint8_t px[4] = {0};
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
@@ -447,33 +450,33 @@ static CGFloat EPLuma(UIImage *img) {
 }
 
 // Масштабированная иконка с кэшем по bid, размеру и виду
-static UIImage *EPIcon(NSString *bid, CGFloat sz) {
+static UIImage *PLIcon(NSString *bid, CGFloat sz) {
     UIUserInterfaceStyle st = gStyle ?: UIScreen.mainScreen.traitCollection.userInterfaceStyle;
     BOOL modern = NO;
     if (@available(iOS 18.0, *)) modern = YES;
     id appearance = nil;
     UIColor *tint = nil;
-    EPIconLook look = modern ? EPHomeLook(&appearance, &tint) : EPIconLookLight;
+    PLIconLook look = modern ? PLHomeLook(&appearance, &tint) : PLIconLookLight;
     // До iOS 18 значки рабочего стола всегда светлые: в «Как в системе» их не темним
-    BOOL dark = modern ? look == EPIconLookDark : (!gSystemTheme && st == UIUserInterfaceStyleDark);
+    BOOL dark = modern ? look == PLIconLookDark : (!gSystemTheme && st == UIUserInterfaceStyleDark);
     NSString *key = [NSString stringWithFormat:@"%@@%d@%d@%d@%@", bid, (int)sz, (int)look, dark, tint.description ?: @""];
-    UIImage *cached = [EPIcons() objectForKey:key];
+    UIImage *cached = [PLIcons() objectForKey:key];
     if (cached) return cached;
 
     // Трейты берутся от вида значков, а не от темы подложки
     UITraitCollection *tc = [UITraitCollection traitCollectionWithUserInterfaceStyle:
                              dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight];
-    __block UIImage *raw = modern ? EPHomeScreenIcon(bid, look, appearance, tint, tc) : nil;
+    __block UIImage *raw = modern ? PLHomeScreenIcon(bid, look, appearance, tint, tc) : nil;
     if (!raw && [UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)]) {
         [tc performAsCurrentTraitCollection:^{
             raw = [UIImage _applicationIconImageForBundleIdentifier:bid format:2 scale:UIScreen.mainScreen.scale];
         }];
-        if (raw && look == EPIconLookTinted && tint) raw = EPTintIcon(raw, tint);
+        if (raw && look == PLIconLookTinted && tint) raw = PLTintIcon(raw, tint);
     }
     if (!raw) return nil;
 
     BOOL darken = !modern && dark; // до iOS 18 тёмный вариант рисуем сами
-    CGFloat dim = darken ? (EPLuma(raw) > kEPLightIconLuma ? kEPDimLight : kEPDimDark) : 0;
+    CGFloat dim = darken ? (PLLuma(raw) > kPLLightIconLuma ? kPLDimLight : kPLDimDark) : 0;
     CGRect r = CGRectMake(0, 0, sz, sz);
     UIImage *result = [[[UIGraphicsImageRenderer alloc] initWithSize:r.size] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         [raw drawInRect:r];
@@ -482,17 +485,17 @@ static UIImage *EPIcon(NSString *bid, CGFloat sz) {
             UIRectFillUsingBlendMode(r, kCGBlendModeSourceAtop);
         }
     }];
-    [EPIcons() setObject:result forKey:key];
+    [PLIcons() setObject:result forKey:key];
     return result;
 }
 
 #pragma mark - Размер значков рабочего стола
 
-typedef struct { CGSize size; CGFloat scale, radius; } EPImageInfo; // раскладка SBIconImageInfo
+typedef struct { CGSize size; CGFloat scale, radius; } PLImageInfo; // раскладка SBIconImageInfo
 
 // Значок из сетки рабочего стола: в Dock и App Library подписей нет никогда, по ним судить нельзя
-static BOOL EPIsRootIconView(UIView *v) {
-    NSString *loc = EPGet(v, @"location") ?: EPGet(v, @"iconLocation");
+static BOOL PLIsRootIconView(UIView *v) {
+    NSString *loc = PLGet(v, @"location") ?: PLGet(v, @"iconLocation");
     if ([loc isKindOfClass:NSString.class]) return [loc containsString:@"Root"];
     for (UIView *p = v.superview; p; p = p.superview) { // запасная проверка по предкам
         NSString *n = NSStringFromClass(p.class);
@@ -501,14 +504,14 @@ static BOOL EPIsRootIconView(UIView *v) {
     return YES;
 }
 
-// «Крупные» на iOS 18: подписи отключены или значок не уже kEPLargeHomeIcon
-static BOOL EPHomeUsesLargeIcons(void) {
+// «Крупные» на iOS 18: подписи отключены или значок не уже kPLLargeHomeIcon
+static BOOL PLHomeUsesLargeIcons(void) {
     static BOOL last = NO; // пока значков не видно, сохраняем прошлый ответ
     if (@available(iOS 18.0, *)) {
         if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return NO;
-        id ic = EPSharedIconController();
+        id ic = PLSharedIconController();
         NSMutableArray<UIView *> *queue = [NSMutableArray array];
-        for (id vc in @[EPGet(EPGet(ic, @"iconManager"), @"rootFolderController") ?: NSNull.null, ic ?: NSNull.null])
+        for (id vc in @[PLGet(PLGet(ic, @"iconManager"), @"rootFolderController") ?: NSNull.null, ic ?: NSNull.null])
             if ([vc isKindOfClass:UIViewController.class] && [vc isViewLoaded]) [queue addObject:[(UIViewController *)vc view]];
         Class iconView = objc_getClass("SBIconView");
         SEL info = NSSelectorFromString(@"iconImageInfo");
@@ -516,14 +519,14 @@ static BOOL EPHomeUsesLargeIcons(void) {
         for (NSUInteger i = 0; i < queue.count && i < 2000; i++) { // обход в ширину с пределом
             UIView *v = queue[i];
             if (!iconView || ![v isKindOfClass:iconView]) { [queue addObjectsFromArray:v.subviews]; continue; }
-            if (!EPIsRootIconView(v)) continue;
+            if (!PLIsRootIconView(v)) continue;
             CGFloat w = 0;
-            if ([v respondsToSelector:info] && [v methodSignatureForSelector:info].methodReturnLength == sizeof(EPImageInfo))
-                w = ((EPImageInfo (*)(id, SEL))objc_msgSend)(v, info).size.width;
+            if ([v respondsToSelector:info] && [v methodSignatureForSelector:info].methodReturnLength == sizeof(PLImageInfo))
+                w = ((PLImageInfo (*)(id, SEL))objc_msgSend)(v, info).size.width;
             if (w > 90) continue; // виджет
             BOOL noLabel = ([v respondsToSelector:area] && !((BOOL (*)(id, SEL))objc_msgSend)(v, area)) ||
                            ([v respondsToSelector:alpha] && ((CGFloat (*)(id, SEL))objc_msgSend)(v, alpha) < 0.05);
-            last = noLabel || w >= kEPLargeHomeIcon;
+            last = noLabel || w >= kPLLargeHomeIcon;
             return last;
         }
     }
@@ -533,7 +536,7 @@ static BOOL EPHomeUsesLargeIcons(void) {
 #pragma mark - Список приложений
 
 // Имя из кэша списка, иначе из SpringBoard, в крайнем случае bundle id
-static NSString *EPName(NSString *bid) {
+static NSString *PLName(NSString *bid) {
     for (NSDictionary *d in gApps) if ([d[@"id"] isEqualToString:bid]) return d[@"name"];
     id a = [[objc_getClass("SBApplicationController") sharedInstance] applicationWithBundleIdentifier:bid];
     NSString *n = [a respondsToSelector:@selector(displayName)] ? [a displayName] : nil;
@@ -541,7 +544,7 @@ static NSString *EPName(NSString *bid) {
 }
 
 // Есть ли видимая иконка; если проверить нечем, считаем что есть
-static BOOL EPHasIcon(id model, NSString *bid) {
+static BOOL PLHasIcon(id model, NSString *bid) {
     SEL get = NSSelectorFromString(@"applicationIconForBundleIdentifier:");
     if (![model respondsToSelector:get]) return YES;
     id icon = ((id (*)(id, SEL, id))objc_msgSend)(model, get, bid);
@@ -552,7 +555,7 @@ static BOOL EPHasIcon(id model, NSString *bid) {
 }
 
 // Сбор через LaunchServices в фоне (не блокирует UI), проверка иконок SpringBoard — в main
-static void EPRefreshApps(void (^done)(void)) {
+static void PLRefreshApps(void (^done)(void)) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSArray *bad = @[@"AAUI", @"AirPlay", @"AirDrop", @"Setup", @"Spotlight", @"PreBoard",
                          @"WebSheet", @"Previews", @"PreviewShell", @"Continuity", @"Diagnosis", @"Feedback", @"FieldTest"];
@@ -576,12 +579,12 @@ static void EPRefreshApps(void (^done)(void)) {
         }];
         dispatch_async(dispatch_get_main_queue(), ^{
             id ctl = [objc_getClass("SBApplicationController") sharedInstance];
-            id model = EPIconModel();
+            id model = PLIconModel();
             NSMutableArray *known = [NSMutableArray array], *shown = [NSMutableArray array];
             for (NSDictionary *d in out) {
                 if (![ctl applicationWithBundleIdentifier:d[@"id"]]) continue;
                 [known addObject:d];
-                if (EPHasIcon(model, d[@"id"])) [shown addObject:d];
+                if (PLHasIcon(model, d[@"id"])) [shown addObject:d];
             }
             NSArray *res = shown.count ? shown : known;
             if (res.count) gApps = [res copy]; // пустой результат не затирает рабочий список
@@ -592,7 +595,7 @@ static void EPRefreshApps(void (^done)(void)) {
 
 #pragma mark - Сцена и ориентация
 
-static UIWindowScene *EPFindScene(void) {
+static UIWindowScene *PLFindScene(void) {
     UIApplication *app = UIApplication.sharedApplication;
     UIWindowScene *s = nil;
     if ([app respondsToSelector:@selector(windowSceneManager)]) {
@@ -605,9 +608,9 @@ static UIWindowScene *EPFindScene(void) {
 }
 
 // Ориентация сцены переднего приложения (сцены приложений живут в FrontBoard, не в connectedScenes)
-static BOOL EPFrontAppLandscape(void) {
+static BOOL PLFrontAppLandscape(void) {
     id app = UIApplication.sharedApplication;
-    NSString *bid = EPGet(EPGet(app, @"_accessibilityFrontMostApplication"), @"bundleIdentifier");
+    NSString *bid = PLGet(PLGet(app, @"_accessibilityFrontMostApplication"), @"bundleIdentifier");
     if (!bid.length) return NO; // на экране SpringBoard
     Class cls = objc_getClass("FBSceneManager");
     if (![cls respondsToSelector:@selector(sharedInstance)]) return NO;
@@ -616,8 +619,8 @@ static BOOL EPFrontAppLandscape(void) {
     if (![mgr respondsToSelector:each]) return NO;
     __block BOOL land = NO;
     void (^check)(id, BOOL *) = ^(id scene, BOOL *stop) {
-        NSString *sid = EPGet(scene, @"identifier");
-        id settings = EPGet(scene, @"settings");
+        NSString *sid = PLGet(scene, @"identifier");
+        id settings = PLGet(scene, @"settings");
         SEL fg = NSSelectorFromString(@"isForeground"), ori = NSSelectorFromString(@"interfaceOrientation");
         if (![sid containsString:bid] || ![settings respondsToSelector:fg] || ![settings respondsToSelector:ori]) return;
         if (!((BOOL (*)(id, SEL))objc_msgSend)(settings, fg)) return;
@@ -629,7 +632,7 @@ static BOOL EPFrontAppLandscape(void) {
 }
 
 // Ландшафт по любому из источников
-static BOOL EPTrimLandscape(void) {
+static BOOL PLTrimLandscape(void) {
     UIApplication *app = UIApplication.sharedApplication;
     SEL s = NSSelectorFromString(@"activeInterfaceOrientation");
     if ([app respondsToSelector:s] &&
@@ -640,19 +643,19 @@ static BOOL EPTrimLandscape(void) {
         UIWindowScene *ws = (UIWindowScene *)c;
         if (ws.screen == UIScreen.mainScreen && UIInterfaceOrientationIsLandscape(ws.interfaceOrientation)) return YES;
     }
-    if (EPFrontAppLandscape()) return YES;
+    if (PLFrontAppLandscape()) return YES;
     CGSize b = UIScreen.mainScreen.bounds.size;
     if (b.width > b.height) return YES;
     // Полноэкранное видео: SpringBoard остаётся в портрете, а устройство повёрнуто
     return UIDeviceOrientationIsLandscape(UIDevice.currentDevice.orientation);
 }
 
-#pragma mark - EPWindow
+#pragma mark - PLWindow
 
-@interface EPWindow : UIWindow
+@interface PLWindow : UIWindow
 @end
 
-@implementation EPWindow
+@implementation PLWindow
 // Пропускаем касания мимо наших вью в приложения под окном
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
@@ -661,15 +664,15 @@ static BOOL EPTrimLandscape(void) {
 }
 @end
 
-#pragma mark - EPCell
+#pragma mark - PLCell
 
-@interface EPCell : UICollectionViewCell
+@interface PLCell : UICollectionViewCell
 @property (nonatomic, strong) UIImageView *icon, *badge;
 @property (nonatomic, strong) UILabel *name;
 - (void)setBid:(NSString *)bid name:(NSString *)n side:(CGFloat)s mode:(NSInteger)m large:(BOOL)large; // mode: 0 нет, 1 "–", 2 "+", 3 уже добавлено
 @end
 
-@implementation EPCell { CGFloat _s; }
+@implementation PLCell { CGFloat _s; }
 - (instancetype)initWithFrame:(CGRect)f {
     self = [super initWithFrame:f];
     if (!self) return nil;
@@ -686,7 +689,7 @@ static BOOL EPTrimLandscape(void) {
 }
 - (void)setBid:(NSString *)bid name:(NSString *)n side:(CGFloat)s mode:(NSInteger)m large:(BOOL)large {
     _s = s;
-    UIImage *i = EPIcon(bid, s);
+    UIImage *i = PLIcon(bid, s);
     self.icon.image = i;
     self.icon.backgroundColor = i ? UIColor.clearColor : UIColor.systemGray4Color; // заглушка без иконки
     self.icon.layer.cornerRadius = s * 0.225; // пропорция радиуса иконки iOS
@@ -712,19 +715,19 @@ static BOOL EPTrimLandscape(void) {
 
 #pragma mark - Интерфейсы контроллеров
 
-@interface EPRootViewController : UIViewController
+@interface PLRootViewController : UIViewController
 @end
 
-@interface EPController : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate>
-@property (nonatomic, strong) EPWindow *window;
+@interface PLController : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate>
+@property (nonatomic, strong) PLWindow *window;
 @property (nonatomic, strong) UIView *dim, *capShadow, *hit, *capsule;
 @property (nonatomic, strong) UIVisualEffectView *panel, *card;
 @property (nonatomic, strong) UICollectionView *pinned, *grid;
 @property (nonatomic, strong) UISearchTextField *search;
 @property (nonatomic, strong) UILabel *cardCaption;
 @property (nonatomic, strong) UIButton *editB, *gridB;
-@property (nonatomic, assign) EPSide side;
-@property (nonatomic, assign) EPTheme theme;
+@property (nonatomic, assign) PLSide side;
+@property (nonatomic, assign) PLTheme theme;
 @property (nonatomic, assign) CGFloat verticalPos, stripH, stripW, stripA;
 @property (nonatomic, assign) BOOL largeIcons;
 @property (nonatomic, assign) BOOL homeLarge; // «Крупные» на рабочем столе
@@ -733,6 +736,9 @@ static BOOL EPTrimLandscape(void) {
 @property (nonatomic, copy) NSArray<NSString *> *apps;
 @property (nonatomic, copy) NSArray<NSDictionary *> *items;
 @property (nonatomic, assign) int tokLock, tokBlank;
+@property (nonatomic, copy) NSString *dragBID; // иконка, которую сейчас держит палец
+@property (nonatomic, assign) BOOL dragOut;    // палец вышел за границу меню: иконка оторвана
+@property (nonatomic, weak) UICollectionView *dragSource;
 @property (nonatomic, strong) id sceneObserver;
 + (instancetype)shared;
 - (void)start;
@@ -743,36 +749,36 @@ static BOOL EPTrimLandscape(void) {
 - (void)closePanelAnimated:(BOOL)animated;
 @end
 
-#pragma mark - EPRootViewController
+#pragma mark - PLRootViewController
 
-@implementation EPRootViewController
+@implementation PLRootViewController
 - (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; }
-- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; [[EPController shared] layout]; }
+- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; [[PLController shared] layout]; }
 // Контракт UIKit: окно твика всегда портретное, поэтому координаты не пересчитываются при повороте
 - (BOOL)shouldAutorotate { return NO; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskPortrait; }
 // Срабатывает только без override стиля; основная синхронизация — в openPanel/reload
 - (void)traitCollectionDidChange:(UITraitCollection *)prev {
     [super traitCollectionDidChange:prev];
-    if (prev.userInterfaceStyle != self.traitCollection.userInterfaceStyle) [[EPController shared] syncStyle];
+    if (prev.userInterfaceStyle != self.traitCollection.userInterfaceStyle) [[PLController shared] syncStyle];
 }
 @end
 
-@implementation EPController
+@implementation PLController
 
 #pragma mark - Жизненный цикл
 
 + (instancetype)shared {
-    static EPController *c;
+    static PLController *c;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ c = [EPController new]; });
+    dispatch_once(&once, ^{ c = [PLController new]; });
     return c;
 }
 - (UIView *)root { return self.window.rootViewController.view; }
 
 - (void)start {
     if (self.window) return;
-    UIWindowScene *scene = EPFindScene();
+    UIWindowScene *scene = PLFindScene();
     if (!scene) { // сцены ещё нет: ждём событие UIKit, а не опрашиваем по таймеру
         if (self.sceneObserver) return;
         __weak typeof(self) weakSelf = self;
@@ -782,11 +788,12 @@ static BOOL EPTrimLandscape(void) {
     }
     if (self.sceneObserver) { [NSNotificationCenter.defaultCenter removeObserver:self.sceneObserver]; self.sceneObserver = nil; }
     [self loadPrefs];
-    self.window = [[EPWindow alloc] initWithWindowScene:scene];
-    self.window.windowLevel = EP_LEVEL;
+    self.window = [[PLWindow alloc] initWithWindowScene:scene];
+    self.window.windowLevel = PL_LEVEL;
     self.window.backgroundColor = UIColor.clearColor;
-    self.window.rootViewController = [EPRootViewController new];
+    self.window.rootViewController = [PLRootViewController new];
     [self observe];
+    [self setupWindowManager];
     self.window.hidden = NO;
     [self build];
     [self syncHomeLayout];
@@ -798,13 +805,13 @@ static BOOL EPTrimLandscape(void) {
 - (void)observe {
     __weak typeof(self) weakSelf = self;
     int t = 0;
-    notify_register_dispatch(EP_NOTIFY, &t, dispatch_get_main_queue(), ^(int x) { [weakSelf reload]; });
+    notify_register_dispatch(PL_NOTIFY, &t, dispatch_get_main_queue(), ^(int x) { [weakSelf reload]; });
     notify_register_dispatch("com.apple.springboard.lockstate", &t, dispatch_get_main_queue(), ^(int x) { [weakSelf sleepCheck]; });
     self.tokLock = t;
     notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &t, dispatch_get_main_queue(), ^(int x) { [weakSelf sleepCheck]; });
     self.tokBlank = t;
     // Darwin-уведомления приходят раньше, чем SpringBoard обновит модель: только сбрасываем кэши
-    void (^invalidate)(int) = ^(int x) { [EPIcons() removeAllObjects]; }; // список не обнуляем
+    void (^invalidate)(int) = ^(int x) { [PLIcons() removeAllObjects]; }; // список не обнуляем
     notify_register_dispatch("com.apple.mobile.application_installed", &t, dispatch_get_main_queue(), invalidate);
     notify_register_dispatch("com.apple.mobile.application_uninstalled", &t, dispatch_get_main_queue(), invalidate);
 
@@ -819,14 +826,14 @@ static BOOL EPTrimLandscape(void) {
                              UIApplicationDidBecomeActiveNotification]) // страховка возврата полоски
         [nc addObserverForName:name object:nil queue:q usingBlock:^(NSNotification *n) { [weakSelf orientationChanged]; }];
     [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:q
-                usingBlock:^(NSNotification *n) { [EPIcons() removeAllObjects]; }];
+                usingBlock:^(NSNotification *n) { [PLIcons() removeAllObjects]; }];
     // Смена языка/региона: имена и иконки перестраиваются в фоне
     [nc addObserverForName:NSCurrentLocaleDidChangeNotification object:nil queue:q
                 usingBlock:^(NSNotification *n) { [weakSelf appsChanged]; }];
     // Смена вида значков на рабочем столе (тонирование, тёмные)
     for (NSString *name in @[@"SBHIconImageAppearanceDidChangeNotification", @"SBIconImageStyleDidChangeNotification"])
         [nc addObserverForName:name object:nil queue:q usingBlock:^(NSNotification *n) {
-            [EPIcons() removeAllObjects];
+            [PLIcons() removeAllObjects];
             [weakSelf syncHomeLayout];
             [weakSelf syncStyle];
             [weakSelf redrawIcons];
@@ -836,41 +843,41 @@ static BOOL EPTrimLandscape(void) {
 #pragma mark - Настройки и тема
 
 - (void)loadPrefs {
-    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:EP_SUITE];
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:PL_SUITE];
     id v;
     v = [d objectForKey:@"enabled"]; self.enabled = v ? [v boolValue] : YES;
     self.largeIcons = [d boolForKey:@"largeIcons"]; // по умолчанию NO
     NSInteger theme = [d integerForKey:@"theme"];
-    self.theme = (theme >= EPThemeSystem && theme <= EPThemeSchedule) ? (EPTheme)theme : EPThemeSystem;
-    gSystemTheme = self.theme == EPThemeSystem;
+    self.theme = (theme >= PLThemeSystem && theme <= PLThemeSchedule) ? (PLTheme)theme : PLThemeSystem;
+    gSystemTheme = self.theme == PLThemeSystem;
     self.darkStart = [d stringForKey:@"darkStart"] ?: @"21:00";
     self.darkEnd = [d stringForKey:@"darkEnd"] ?: @"07:00";
-    v = [d objectForKey:@"side"]; self.side = (v && [v integerValue] == EPSideLeft) ? EPSideLeft : EPSideRight;
+    v = [d objectForKey:@"side"]; self.side = (v && [v integerValue] == PLSideLeft) ? PLSideLeft : PLSideRight;
     // Значения ограничиваются: plist могли отредактировать вручную
     v = [d objectForKey:@"verticalPos"]; self.verticalPos = v ? MIN(1, MAX(0, [v doubleValue])) : 0.5;
-    self.apps = EPSplit([d stringForKey:@"apps"] ?: @"com.apple.mobilesafari,com.apple.camera,com.apple.mobilenotes,com.apple.calculator,com.apple.MobileSMS");
+    self.apps = PLSplit([d stringForKey:@"apps"] ?: @"com.apple.mobilesafari,com.apple.camera,com.apple.mobilenotes,com.apple.calculator,com.apple.MobileSMS");
     v = [d objectForKey:@"stripHeight"]; self.stripH = v ? MIN(140, MAX(40, [v doubleValue])) : 68;
     v = [d objectForKey:@"stripWidth"]; self.stripW = v ? MIN(14, MAX(4, [v doubleValue])) : 4.5;
     v = [d objectForKey:@"stripAlpha"]; self.stripA = v ? MIN(1, MAX(0.2, [v doubleValue])) : 0.55;
 }
 // Сохраняем только то, что меняется жестами внутри SpringBoard
 - (void)save {
-    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:EP_SUITE];
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:PL_SUITE];
     [d setObject:[self.apps componentsJoinedByString:@","] forKey:@"apps"];
     [d setInteger:self.side forKey:@"side"];
     [d setDouble:self.verticalPos forKey:@"verticalPos"];
 }
 - (UIUserInterfaceStyle)effectiveStyle {
     switch (self.theme) {
-        case EPThemeLight: return UIUserInterfaceStyleLight;
-        case EPThemeDark: return UIUserInterfaceStyleDark;
-        case EPThemeSchedule:
-            return EPIsDarkBySchedule(self.darkStart, self.darkEnd) ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-        case EPThemeSystem: break;
+        case PLThemeLight: return UIUserInterfaceStyleLight;
+        case PLThemeDark: return UIUserInterfaceStyleDark;
+        case PLThemeSchedule:
+            return PLIsDarkBySchedule(self.darkStart, self.darkEnd) ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+        case PLThemeSystem: break;
     }
     // «Как в системе»: затемнённый рабочий стол важнее светлой темы iPhone
     if (@available(iOS 18.0, *)) {
-        if (EPHomeBackdropDark()) return UIUserInterfaceStyleDark;
+        if (PLHomeBackdropDark()) return UIUserInterfaceStyleDark;
     }
     return UIScreen.mainScreen.traitCollection.userInterfaceStyle;
 }
@@ -878,7 +885,7 @@ static BOOL EPTrimLandscape(void) {
     gStyle = [self effectiveStyle]; // до override: колбэк UIKit увидит уже новое значение
     // «Как в системе» — без override, тогда UIKit сам присылает traitCollectionDidChange:
     // Без override только когда «Как в системе» совпала с темой iPhone
-    BOOL follow = self.theme == EPThemeSystem && gStyle == UIScreen.mainScreen.traitCollection.userInterfaceStyle;
+    BOOL follow = self.theme == PLThemeSystem && gStyle == UIScreen.mainScreen.traitCollection.userInterfaceStyle;
     UIUserInterfaceStyle forced = follow ? UIUserInterfaceStyleUnspecified : gStyle;
     gForcedStyle = forced;
     if (self.window.overrideUserInterfaceStyle != forced) self.window.overrideUserInterfaceStyle = forced;
@@ -886,8 +893,8 @@ static BOOL EPTrimLandscape(void) {
     for (UIVisualEffectView *v in @[self.panel ?: (id)NSNull.null, self.card ?: (id)NSNull.null]) {
         if (![v isKindOfClass:UIVisualEffectView.class]) continue;
         v.overrideUserInterfaceStyle = forced;
-        if (v.effect) v.effect = EPGlassEffect();
-        EPRim(v);
+        if (v.effect) v.effect = PLGlassEffect();
+        PLRim(v);
     }
 }
 // Перерисовка видимых ячеек кроссфейдом: картинки рендерятся синхронно, пустых кадров нет
@@ -931,11 +938,11 @@ static BOOL EPTrimLandscape(void) {
 - (void)applyState {
     BOOL visible = self.enabled && !self.asleep && !self.landscape;
     self.window.hidden = !visible;
-    if (!visible) [self collapseNow];
+    if (!visible) { [self collapseNow]; [[PLWindowManager shared] dismissSplitAnimated:NO]; } // блокировка, выключение, ландшафт
 }
 // Размер значков рабочего стола изменился — перестраиваем открытое меню
 - (void)syncHomeLayout {
-    BOOL large = EPHomeUsesLargeIcons();
+    BOOL large = PLHomeUsesLargeIcons();
     if (self.homeLarge == large) return;
     self.homeLarge = large;
     ((UICollectionViewFlowLayout *)self.pinned.collectionViewLayout).itemSize =
@@ -947,8 +954,9 @@ static BOOL EPTrimLandscape(void) {
 }
 - (void)orientationChanged {
     if (!self.window) return;
-    if (EPTrimLandscape()) { // ландшафт: мгновенно сворачиваемся и прячем окно
+    if (PLTrimLandscape()) { // ландшафт: мгновенно сворачиваемся и прячем окно
         [self collapseNow];
+        [[PLWindowManager shared] dismissSplitAnimated:NO]; // Split работает только в портрете
         self.landscape = YES;
         self.window.hidden = YES;
         return;
@@ -963,7 +971,7 @@ static BOOL EPTrimLandscape(void) {
         if (comeback) root.alpha = 0;
         [weakSelf layoutCapsule];
         if (comeback && !weakSelf.opened) {
-            CGFloat tx = weakSelf.side == EPSideLeft ? -kEPPeek : kEPPeek;
+            CGFloat tx = weakSelf.side == PLSideLeft ? -kPLPeek : kPLPeek;
             weakSelf.capsule.transform = weakSelf.capShadow.transform = CGAffineTransformMakeTranslation(tx, 0);
         }
         weakSelf.window.hidden = !visible;
@@ -1017,42 +1025,42 @@ static BOOL EPTrimLandscape(void) {
 #pragma mark - Геометрия
 
 // В «Как в системе» размер диктует рабочий стол, иначе — тумблер
-- (BOOL)isEffectiveLargeIcons { return self.theme == EPThemeSystem ? self.homeLarge : self.largeIcons; }
-- (CGFloat)panelWidth { return [self isEffectiveLargeIcons] ? kEPPanelWidthBig : kEPPanelWidth; }
+- (BOOL)isEffectiveLargeIcons { return self.theme == PLThemeSystem ? self.homeLarge : self.largeIcons; }
+- (CGFloat)panelWidth { return [self isEffectiveLargeIcons] ? kPLPanelWidthBig : kPLPanelWidth; }
 // Зона касания вдоль края, по вертикали в пределах Safe Area
 - (CGRect)hitFrame {
     CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
-    CGFloat h = self.stripH + 2 * kEPHitPadding;
-    CGFloat top = s.top + kEPSafeGap, usable = (b.height - s.bottom - kEPSafeGap) - top - h;
+    CGFloat h = self.stripH + 2 * kPLHitPadding;
+    CGFloat top = s.top + kPLSafeGap, usable = (b.height - s.bottom - kPLSafeGap) - top - h;
     CGFloat y = top + MIN(1, MAX(0, self.verticalPos)) * usable;
-    return CGRectMake(self.side == EPSideLeft ? 0 : b.width - kEPHitWidth, y, kEPHitWidth, h);
+    return CGRectMake(self.side == PLSideLeft ? 0 : b.width - kPLHitWidth, y, kPLHitWidth, h);
 }
 // Видимый язычок внутри зоны касания
 - (CGRect)capsuleFrame {
     CGSize b = [self root].bounds.size; CGRect h = [self hitFrame];
-    CGFloat x = self.side == EPSideLeft ? kEPCapInset : b.width - kEPCapInset - self.stripW;
-    return CGRectMake(x, h.origin.y + kEPHitPadding, self.stripW, self.stripH);
+    CGFloat x = self.side == PLSideLeft ? kPLCapInset : b.width - kPLCapInset - self.stripW;
+    return CGRectMake(x, h.origin.y + kPLHitPadding, self.stripW, self.stripH);
 }
 - (CGFloat)panelHeight {
     UIEdgeInsets s = self.window.safeAreaInsets;
-    CGFloat avail = [self root].bounds.size.height - s.top - s.bottom - 2 * kEPPanelMargin;
-    return MIN(avail, kEPPanelTop + MAX(1, self.apps.count) * ([self isEffectiveLargeIcons] ? kEPRowHeightBig : kEPRowHeight) + kEPPanelBar);
+    CGFloat avail = [self root].bounds.size.height - s.top - s.bottom - 2 * kPLPanelMargin;
+    return MIN(avail, kPLPanelTop + MAX(1, self.apps.count) * ([self isEffectiveLargeIcons] ? kPLRowHeightBig : kPLRowHeight) + kPLPanelBar);
 }
 // Панель центрируется по полоске и не выходит за Safe Area
 - (CGRect)panelFrame {
     CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
     CGFloat h = [self panelHeight], cy = CGRectGetMidY([self capsuleFrame]);
-    CGFloat y = MAX(s.top + kEPPanelMargin, MIN(cy - h / 2, b.height - s.bottom - kEPPanelMargin - h));
-    CGFloat x = self.side == EPSideLeft ? s.left + kEPPanelMargin : b.width - s.right - kEPPanelMargin - [self panelWidth];
+    CGFloat y = MAX(s.top + kPLPanelMargin, MIN(cy - h / 2, b.height - s.bottom - kPLPanelMargin - h));
+    CGFloat x = self.side == PLSideLeft ? s.left + kPLPanelMargin : b.width - s.right - kPLPanelMargin - [self panelWidth];
     return CGRectMake(x, y, [self panelWidth], h);
 }
 // Карточка рядом с панелью, не перекрывая её
 - (CGRect)cardFrame {
     CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets; CGRect p = [self panelFrame];
-    CGFloat h = MIN(b.height - s.top - s.bottom - 2 * kEPPanelMargin, kEPCardMaxHeight);
-    CGFloat x = self.side == EPSideLeft ? CGRectGetMaxX(p) + kEPSafeGap : kEPCardSide;
-    CGFloat w = self.side == EPSideLeft ? b.width - kEPCardSide - x : CGRectGetMinX(p) - kEPSafeGap - kEPCardSide;
-    CGFloat y = MAX(s.top + kEPPanelMargin, MIN(CGRectGetMidY(p) - h / 2, b.height - s.bottom - kEPPanelMargin - h));
+    CGFloat h = MIN(b.height - s.top - s.bottom - 2 * kPLPanelMargin, kPLCardMaxHeight);
+    CGFloat x = self.side == PLSideLeft ? CGRectGetMaxX(p) + kPLSafeGap : kPLCardSide;
+    CGFloat w = self.side == PLSideLeft ? b.width - kPLCardSide - x : CGRectGetMinX(p) - kPLSafeGap - kPLCardSide;
+    CGFloat y = MAX(s.top + kPLPanelMargin, MIN(CGRectGetMidY(p) - h / 2, b.height - s.bottom - kPLPanelMargin - h));
     return CGRectMake(x, y, w, h);
 }
 - (void)layoutCapsule {
@@ -1073,7 +1081,7 @@ static BOOL EPTrimLandscape(void) {
 }
 - (void)layout {
     if (![self root] || !self.capsule) return;
-    BOOL land = EPTrimLandscape();
+    BOOL land = PLTrimLandscape();
     if (land || self.landscape) { [self orientationChanged]; return; } // единая точка смены ориентации
     [self layoutCapsule];
     if (self.opened) { self.panel.frame = [self panelFrame]; [self layoutPanelContents]; }
@@ -1087,28 +1095,28 @@ static BOOL EPTrimLandscape(void) {
 - (void)capPan:(UIPanGestureRecognizer *)g {
     if ((g.state != UIGestureRecognizerStateBegan && g.state != UIGestureRecognizerStateChanged) || self.dragging) return;
     CGFloat tx = [g translationInView:g.view].x;
-    if ((self.side == EPSideLeft ? tx : -tx) >= kEPOpenSwipe) { g.enabled = NO; g.enabled = YES; [self openPanel]; }
+    if ((self.side == PLSideLeft ? tx : -tx) >= kPLOpenSwipe) { g.enabled = NO; g.enabled = YES; [self openPanel]; }
 }
 // Долгое удержание: перенос полоски к любому краю
 - (void)capDrag:(UILongPressGestureRecognizer *)g {
     UIView *root = [self root]; CGPoint p = [g locationInView:root];
     CGSize b = root.bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
-    CGFloat h = self.stripH + 2 * kEPHitPadding;
+    CGFloat h = self.stripH + 2 * kPLHitPadding;
     __weak typeof(self) weakSelf = self;
     if (g.state == UIGestureRecognizerStateBegan) {
-        self.dragging = YES; EPHaptic(UIImpactFeedbackStyleMedium);
+        self.dragging = YES; PLHaptic(UIImpactFeedbackStyleMedium);
         [UIView animateWithDuration:0.2 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0 options:0 animations:^{
             weakSelf.capsule.transform = weakSelf.capShadow.transform = CGAffineTransformMakeScale(1.6, 1.12);
             weakSelf.capsule.alpha = weakSelf.capShadow.alpha = 0.9;
         } completion:nil];
     } else if (g.state == UIGestureRecognizerStateChanged) {
-        CGFloat cx = MIN(b.width - kEPHitWidth / 2, MAX(kEPHitWidth / 2, p.x));
-        CGFloat cy = MIN(b.height - s.bottom - kEPSafeGap - h / 2, MAX(s.top + kEPSafeGap + h / 2, p.y));
+        CGFloat cx = MIN(b.width - kPLHitWidth / 2, MAX(kPLHitWidth / 2, p.x));
+        CGFloat cy = MIN(b.height - s.bottom - kPLSafeGap - h / 2, MAX(s.top + kPLSafeGap + h / 2, p.y));
         self.hit.center = self.capsule.center = self.capShadow.center = CGPointMake(cx, cy);
     } else { // отпустили: прилипаем к ближайшему краю и сохраняем
         CGPoint c = self.hit.center;
-        self.side = c.x < b.width / 2 ? EPSideLeft : EPSideRight;
-        CGFloat top = s.top + kEPSafeGap, usable = (b.height - s.bottom - kEPSafeGap) - top - h;
+        self.side = c.x < b.width / 2 ? PLSideLeft : PLSideRight;
+        CGFloat top = s.top + kPLSafeGap, usable = (b.height - s.bottom - kPLSafeGap) - top - h;
         self.verticalPos = MIN(1, MAX(0, (c.y - h / 2 - top) / usable));
         self.dragging = NO; [self save];
         [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.3 options:0 animations:^{
@@ -1126,19 +1134,20 @@ static BOOL EPTrimLandscape(void) {
 // Создаётся только на время показа
 - (void)buildPanel {
     if (self.panel) return;
-    self.panel = [[EPGlassView alloc] initWithEffect:EPGlassEffect()];
+    self.panel = [[PLGlassView alloc] initWithEffect:PLGlassEffect()];
     self.panel.overrideUserInterfaceStyle = self.window.overrideUserInterfaceStyle;
-    EPStyle(self.panel, kEPCorner); self.panel.hidden = YES;
+    PLStyle(self.panel, kPLCorner); self.panel.hidden = YES;
     UICollectionViewFlowLayout *fl = [UICollectionViewFlowLayout new];
     fl.itemSize = [self isEffectiveLargeIcons] ? CGSizeMake(80, 64) : CGSizeMake(70, 74); fl.minimumLineSpacing = 6; fl.sectionInset = UIEdgeInsetsMake(4, 8, 4, 8);
     self.pinned = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:fl];
     self.pinned.backgroundColor = UIColor.clearColor; self.pinned.showsVerticalScrollIndicator = NO;
     self.pinned.dataSource = self; self.pinned.delegate = self;
-    [self.pinned registerClass:EPCell.class forCellWithReuseIdentifier:@"c"];
+    [self.pinned registerClass:PLCell.class forCellWithReuseIdentifier:@"c"];
     // Перестановка иконок в режиме редактирования
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(reorder:)];
-    lp.minimumPressDuration = 0.25;
+    lp.minimumPressDuration = 0.25; lp.name = @"pl.reorder"; lp.delegate = self;
     [self.pinned addGestureRecognizer:lp];
+    [self attachDragTo:self.pinned];
     // Кнопки «редактировать» и «все приложения»
     self.editB = [UIButton buttonWithType:UIButtonTypeSystem]; self.editB.clipsToBounds = YES;
     [self.editB addTarget:self action:@selector(toggleEdit) forControlEvents:UIControlEventTouchUpInside];
@@ -1162,9 +1171,9 @@ static BOOL EPTrimLandscape(void) {
 - (void)layoutPanelContents {
     if (!self.panel) return;
     CGFloat w = [self panelWidth]; CGSize sz = [self panelFrame].size;
-    CGFloat cy = sz.height - kEPPanelBar / 2, s = self.editing ? 24 : 32, ph = MAX(0, sz.height - kEPPanelTop - kEPPanelBar);
+    CGFloat cy = sz.height - kPLPanelBar / 2, s = self.editing ? 24 : 32, ph = MAX(0, sz.height - kPLPanelTop - kPLPanelBar);
     // bounds/center вместо frame: безопасно при активном transform
-    self.pinned.bounds = CGRectMake(0, 0, w, ph); self.pinned.center = CGPointMake(w / 2, kEPPanelTop + ph / 2);
+    self.pinned.bounds = CGRectMake(0, 0, w, ph); self.pinned.center = CGPointMake(w / 2, kPLPanelTop + ph / 2);
     self.editB.bounds = CGRectMake(0, 0, s, s); self.editB.layer.cornerRadius = s / 2;
     self.editB.center = CGPointMake(self.editing ? w / 2 : w / 2 + 17, cy);
     self.gridB.bounds = CGRectMake(0, 0, 32, 32); self.gridB.center = CGPointMake(w / 2 - 17, cy);
@@ -1186,13 +1195,13 @@ static BOOL EPTrimLandscape(void) {
 #pragma mark - Открытие и закрытие
 
 - (CGAffineTransform)hiddenTransform:(CGFloat)scale slide:(CGFloat)slide {
-    CGFloat tx = self.side == EPSideLeft ? -slide : slide;
+    CGFloat tx = self.side == PLSideLeft ? -slide : slide;
     return CGAffineTransformConcat(CGAffineTransformMakeScale(scale, scale), CGAffineTransformMakeTranslation(tx, 0));
 }
 - (void)openPanel {
     if (self.opened || !self.enabled || self.landscape) return;
     self.opened = YES; self.closing = NO;
-    if (@available(iOS 18.0, *)) [EPIcons() removeAllObjects]; // вид системных иконок мог измениться
+    if (@available(iOS 18.0, *)) [PLIcons() removeAllObjects]; // вид системных иконок мог измениться
     [self syncStyle]; // смена расписания/системной темы учитывается здесь
     [self pruneApps];
     [self syncHomeLayout]; // до построения панели
@@ -1203,15 +1212,15 @@ static BOOL EPTrimLandscape(void) {
     self.panel.transform = CGAffineTransformIdentity;
     self.panel.frame = [self panelFrame]; // сразу финальный frame, анимируется только transform
     [self layoutPanelContents];
-    EPSetShown(self.panel, NO);
-    self.panel.transform = [self hiddenTransform:0.90 slide:kEPOpenSlide];
-    EPHaptic(UIImpactFeedbackStyleLight);
+    PLSetShown(self.panel, NO);
+    self.panel.transform = [self hiddenTransform:0.90 slide:kPLOpenSlide];
+    PLHaptic(UIImpactFeedbackStyleLight);
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.15 animations:^{ weakSelf.capsule.alpha = weakSelf.capShadow.alpha = 0; }];
     [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.90 initialSpringVelocity:0.35
                         options:UIViewAnimationOptionBeginFromCurrentState animations:^{
         weakSelf.panel.transform = CGAffineTransformIdentity;
-        EPSetShown(weakSelf.panel, YES);
+        PLSetShown(weakSelf.panel, YES);
         weakSelf.dim.alpha = 1;
     } completion:nil];
 }
@@ -1230,8 +1239,8 @@ static BOOL EPTrimLandscape(void) {
     self.capsule.alpha = self.capShadow.alpha = 0;
     [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.92 initialSpringVelocity:0.2
                         options:UIViewAnimationOptionBeginFromCurrentState animations:^{
-        weakSelf.panel.transform = [weakSelf hiddenTransform:0.90 slide:kEPOpenSlide];
-        EPSetShown(weakSelf.panel, NO);
+        weakSelf.panel.transform = [weakSelf hiddenTransform:0.90 slide:kPLOpenSlide];
+        PLSetShown(weakSelf.panel, NO);
         weakSelf.dim.alpha = 0;
     } completion:finish];
     // Полоска проявляется на месте под конец ухода панели (задержка — часть анимации, не таймер)
@@ -1241,6 +1250,8 @@ static BOOL EPTrimLandscape(void) {
 }
 // Мгновенное сворачивание: блокировка, поворот, настройки
 - (void)collapseNow {
+    [[PLWindowManager shared] cancelDrag]; // no-op, если палец уже отпущен
+    self.dragBID = nil; self.dragOut = NO; self.dim.userInteractionEnabled = YES;
     self.opened = NO; self.closing = NO; self.editing = NO; self.cardOn = NO;
     [self unloadCard]; [self unloadPanel];
     self.dim.hidden = YES; self.dim.alpha = 0; self.hit.hidden = NO;
@@ -1257,14 +1268,16 @@ static BOOL EPTrimLandscape(void) {
 }
 // capPan: горизонтально внутрь экрана; backPan: горизонтально к краю
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if ([g.name isEqualToString:@"pl.drag"]) return !self.editing && !self.reordering; // в режиме редактирования иконки только переставляются
+    if ([g.name isEqualToString:@"pl.reorder"]) return self.editing;
     if (![g isKindOfClass:UIPanGestureRecognizer.class]) return YES;
     CGPoint v = [(UIPanGestureRecognizer *)g velocityInView:g.view];
     if (g.view == self.hit) {
-        BOOL inward = self.side == EPSideLeft ? v.x > 0 : v.x < 0;
+        BOOL inward = self.side == PLSideLeft ? v.x > 0 : v.x < 0;
         return inward && fabs(v.x) > fabs(v.y); // вертикальное движение — сразу NO
     }
     if (self.editing || self.reordering) return NO;
-    BOOL toEdge = self.side == EPSideLeft ? v.x < 0 : v.x > 0;
+    BOOL toEdge = self.side == PLSideLeft ? v.x < 0 : v.x > 0;
     return toEdge && fabs(v.x) > fabs(v.y) * 1.5;
 }
 // Жесты полоски ни с кем не делят касание
@@ -1274,7 +1287,7 @@ static BOOL EPTrimLandscape(void) {
 - (void)swipeBack:(UIPanGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateChanged || !self.opened) return;
     CGFloat tx = [g translationInView:g.view].x;
-    if (self.side == EPSideLeft ? tx < -kEPCloseSwipe : tx > kEPCloseSwipe) {
+    if (self.side == PLSideLeft ? tx < -kPLCloseSwipe : tx > kPLCloseSwipe) {
         g.enabled = NO; g.enabled = YES; // отменяем жест, чтобы не сработал повторно
         [self closePanelAnimated:YES];
     }
@@ -1291,12 +1304,12 @@ static BOOL EPTrimLandscape(void) {
     [self.grid reloadData];
 }
 - (void)buildCard {
-    self.card = [[EPGlassView alloc] initWithEffect:EPGlassEffect()];
+    self.card = [[PLGlassView alloc] initWithEffect:PLGlassEffect()];
     self.card.overrideUserInterfaceStyle = self.window.overrideUserInterfaceStyle;
-    EPStyle(self.card, kEPCorner);
+    PLStyle(self.card, kPLCorner);
     // Системное поле поиска
     UISearchTextField *tf = [UISearchTextField new];
-    tf.placeholder = EPLoc(@"SEARCH_APPS", @"Search Apps"); tf.font = [UIFont systemFontOfSize:15];
+    tf.placeholder = PLLoc(@"SEARCH_APPS", @"Search Apps"); tf.font = [UIFont systemFontOfSize:15];
     tf.returnKeyType = UIReturnKeySearch;
     tf.autocorrectionType = UITextAutocorrectionTypeNo;
     tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
@@ -1305,7 +1318,7 @@ static BOOL EPTrimLandscape(void) {
     self.search = tf;
     // Заголовок секции
     self.cardCaption = [UILabel new];
-    self.cardCaption.text = EPLoc(@"ALL_APPS", @"All Apps");
+    self.cardCaption.text = PLLoc(@"ALL_APPS", @"All Apps");
     self.cardCaption.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
     self.cardCaption.textColor = UIColor.secondaryLabelColor;
     // Сетка приложений
@@ -1314,12 +1327,13 @@ static BOOL EPTrimLandscape(void) {
     self.grid = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:fl];
     self.grid.backgroundColor = UIColor.clearColor; self.grid.dataSource = self; self.grid.delegate = self;
     self.grid.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-    [self.grid registerClass:EPCell.class forCellWithReuseIdentifier:@"c"];
+    [self.grid registerClass:PLCell.class forCellWithReuseIdentifier:@"c"];
+    [self attachDragTo:self.grid];
     for (UIView *v in @[tf, self.cardCaption, self.grid]) [self.card.contentView addSubview:v];
     [[self root] addSubview:self.card];
     [self refreshItems]; // сразу из кэша
     __weak typeof(self) weakSelf = self;
-    EPRefreshApps(^{ [weakSelf refreshItems]; [weakSelf.grid reloadData]; }); // затем актуальный список
+    PLRefreshApps(^{ [weakSelf refreshItems]; [weakSelf.grid reloadData]; }); // затем актуальный список
 }
 - (void)layoutCard {
     if (!self.card) return;
@@ -1340,11 +1354,11 @@ static BOOL EPTrimLandscape(void) {
     [self unloadCard]; // прежняя карточка могла ещё доигрывать закрытие
     [self buildCard];
     [self layoutCard];
-    EPSetShown(self.card, NO);
-    self.card.transform = [self hiddenTransform:0.92 slide:kEPCardSlide];
+    PLSetShown(self.card, NO);
+    self.card.transform = [self hiddenTransform:0.92 slide:kPLCardSlide];
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.90 initialSpringVelocity:0.35 options:0 animations:^{
-        EPSetShown(weakSelf.card, YES);
+        PLSetShown(weakSelf.card, YES);
         weakSelf.card.transform = CGAffineTransformIdentity;
     } completion:nil];
 }
@@ -1355,8 +1369,8 @@ static BOOL EPTrimLandscape(void) {
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.32 delay:0
                         options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        EPSetShown(weakSelf.card, NO);
-        weakSelf.card.transform = [weakSelf hiddenTransform:0.92 slide:kEPCardSlide];
+        PLSetShown(weakSelf.card, NO);
+        weakSelf.card.transform = [weakSelf hiddenTransform:0.92 slide:kPLCardSlide];
     } completion:^(BOOL f) { if (!weakSelf.cardOn) [weakSelf unloadCard]; }];
 }
 - (void)unloadCard {
@@ -1405,9 +1419,9 @@ static BOOL EPTrimLandscape(void) {
     [self save];
 }
 - (void)appsChanged {
-    [EPIcons() removeAllObjects];
+    [PLIcons() removeAllObjects];
     __weak typeof(self) weakSelf = self;
-    EPRefreshApps(^{
+    PLRefreshApps(^{
         [weakSelf pruneApps];
         [weakSelf.pinned reloadData];
         if (weakSelf.opened) [weakSelf resizePanel];
@@ -1431,10 +1445,10 @@ static BOOL EPTrimLandscape(void) {
     return cv == self.pinned ? self.apps.count : self.items.count;
 }
 - (UICollectionViewCell *)collectionView:(UICollectionView *)cv cellForItemAtIndexPath:(NSIndexPath *)i {
-    EPCell *c = [cv dequeueReusableCellWithReuseIdentifier:@"c" forIndexPath:i];
+    PLCell *c = [cv dequeueReusableCellWithReuseIdentifier:@"c" forIndexPath:i];
     if (cv == self.pinned) {
         NSString *b = self.apps[i.item];
-        [c setBid:b name:EPName(b) side:([self isEffectiveLargeIcons] ? 60 : 52) mode:self.editing ? 1 : 0 large:[self isEffectiveLargeIcons]];
+        [c setBid:b name:PLName(b) side:([self isEffectiveLargeIcons] ? 60 : 52) mode:self.editing ? 1 : 0 large:[self isEffectiveLargeIcons]];
     } else {
         NSDictionary *d = self.items[i.item];
         BOOL added = [self.apps containsObject:d[@"id"]];
@@ -1479,6 +1493,66 @@ static BOOL EPTrimLandscape(void) {
         self.reordering = NO;
     }
 }
+#pragma mark - Перетаскивание иконки на экран
+
+// Менеджеру нужны стекло и форма из этого файла: свой код стиля он не дублирует
+- (void)setupWindowManager {
+    PLWindowManager *wm = [PLWindowManager shared];
+    wm.windowScene = self.window.windowScene;
+    wm.effectProvider = ^UIVisualEffect *{ return PLGlassEffect(); };
+    wm.shapeStyler = ^(UIVisualEffectView *v, CGFloat r) { PLStyle(v, r); };
+}
+- (void)attachDragTo:(UICollectionView *)cv {
+    UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(iconDrag:)];
+    g.minimumPressDuration = 0.3; g.allowableMovement = 12; g.name = @"pl.drag"; g.delegate = self;
+    [cv addGestureRecognizer:g];
+}
+// Расстояние от точки до меню (панель + карточка); 0 внутри
+- (CGFloat)distanceFromMenu:(CGPoint)p {
+    CGRect r = self.panel.frame;
+    if (self.cardOn && self.card) r = CGRectUnion(r, self.card.frame);
+    CGFloat dx = MAX(MAX(CGRectGetMinX(r) - p.x, p.x - CGRectGetMaxX(r)), 0);
+    CGFloat dy = MAX(MAX(CGRectGetMinY(r) - p.y, p.y - CGRectGetMaxY(r)), 0);
+    return hypot(dx, dy);
+}
+// Удержание и вынос иконки за меню: до выхода жест ничего не рисует, после — всё делает PLWindowManager
+- (void)iconDrag:(UILongPressGestureRecognizer *)g {
+    UICollectionView *cv = (UICollectionView *)g.view;
+    CGPoint p = [g locationInView:[self root]];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        NSIndexPath *ip = [cv indexPathForItemAtPoint:[g locationInView:cv]];
+        if (!ip || self.editing) { g.enabled = NO; g.enabled = YES; return; }
+        self.dragBID = cv == self.pinned ? self.apps[ip.item] : self.items[ip.item][@"id"];
+        self.dragSource = cv; self.dragOut = NO;
+        cv.scrollEnabled = NO; // палец не должен листать список под собой
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        if (!self.dragBID) return;
+        if (self.dragOut) { [[PLWindowManager shared] updateDragToPoint:p]; return; }
+        if ([self distanceFromMenu:p] <= kPLDragTear) return;
+        self.dragOut = [[PLWindowManager shared] beginDragWithBundleID:self.dragBID icon:PLIcon(self.dragBID, kPLDragIconSize)
+                                                              iconSize:kPLDragIconSize atPoint:p];
+        if (self.dragOut) [self retractMenuForDrag];
+    } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
+        cv.scrollEnabled = YES;
+        BOOL out = self.dragOut;
+        self.dragBID = nil; self.dragOut = NO;
+        if (!out) return;
+        [[PLWindowManager shared] endDragAtPoint:p cancelled:g.state != UIGestureRecognizerStateEnded];
+        [self collapseNow]; // теперь меню можно выгрузить: жест уже завершён
+    }
+}
+// Панель и карточка уезжают за край, но остаются в иерархии: иначе UIKit отменит жест, который их держит
+- (void)retractMenuForDrag {
+    self.dim.userInteractionEnabled = NO;
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0.2
+                        options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        typeof(self) s = weakSelf; if (!s) return;
+        s.panel.transform = [s hiddenTransform:0.90 slide:kPLOpenSlide]; PLSetShown(s.panel, NO);
+        if (s.card) { s.card.transform = [s hiddenTransform:0.92 slide:kPLCardSlide]; PLSetShown(s.card, NO); }
+        s.dim.alpha = 0;
+    } completion:nil];
+}
 @end
 
 #pragma mark - Хуки и защита от бутлупа
@@ -1487,11 +1561,11 @@ static BOOL EPTrimLandscape(void) {
 - (void)applicationDidFinishLaunching:(id)application {
     %orig;
     dispatch_async(dispatch_get_main_queue(), ^{ // следующий проход runloop: SpringBoard закончил свою инициализацию
-        [[EPController shared] start];
-        EPRefreshApps(nil); // разовый прогрев списка
+        [[PLController shared] start];
+        PLRefreshApps(nil); // разовый прогрев списка
         // Единственная отложенная операция: «прожил N секунд» нельзя узнать из события
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kEPGuardSeconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            unlink(EP_GUARD_FILE);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kPLGuardSeconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            unlink(PL_GUARD_FILE);
         });
     });
 }
@@ -1501,70 +1575,95 @@ static BOOL EPTrimLandscape(void) {
 %hook SBIconController
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    [[EPController shared] orientationChanged];
-    [[EPController shared] syncStyle];
-    [[EPController shared] syncHomeLayout];
+    [[PLController shared] orientationChanged];
+    [[PLController shared] syncStyle];
+    [[PLController shared] syncHomeLayout];
+    [[PLWindowManager shared] dismissSplitAnimated:NO]; // рабочий стол на экране: Split закрывается
 }
 %end
 
 // Свайп вверх за Home Bar сворачивает открытую панель
-static void EPHomeBarPulled(void) {
-    EPController *c = [EPController shared];
+static void PLHomeBarPulled(void) {
+    PLController *c = [PLController shared];
     if (c.opened) [c closePanelAnimated:YES];
+    [[PLWindowManager shared] dismissSplitAnimated:YES]; // жест «домой» из Split
 }
 
-%group EPHomeBarGesture // сигнатура с andGesture:
+%group PLHomeBarGesture // сигнатура с andGesture:
 %hook SBFluidSwitcherGestureManager
 - (void)grabberTongueBeganPulling:(id)tongue withDistance:(double)distance andVelocity:(double)velocity andGesture:(id)gesture {
-    EPHomeBarPulled();
+    PLHomeBarPulled();
     %orig;
 }
 %end
 %end
 
-%group EPHomeBarPlain // старая сигнатура без жеста
+%group PLHomeBarPlain // старая сигнатура без жеста
 %hook SBFluidSwitcherGestureManager
 - (void)grabberTongueBeganPulling:(id)tongue withDistance:(double)distance andVelocity:(double)velocity {
-    EPHomeBarPulled();
+    PLHomeBarPulled();
     %orig;
 }
 %end
 %end
 
 // Нажатие «солнца»: подложка перекрашивается сразу, без переоткрытия панели
-%group EPWallpaperSun
+%group PLWallpaperSun
 %hook SBHIconManager
 - (void)toggleHomeScreenWallpaperDim:(id)sender {
     %orig;
-    [[EPController shared] syncStyle];
+    [[PLController shared] syncStyle];
+}
+%end
+%end
+
+// Управляемые сцены Split View: SpringBoard постоянно шлёт им «полный экран» и «в фон».
+// Хук подменяет frame, safeArea и foreground. Вне Split hasManagedScenes == NO и хук ничего не делает
+%group PLSceneGuard
+%hook FBScene
+- (void)updateSettings:(id)settings withTransitionContext:(id)context completion:(id)completion {
+    PLWindowManager *wm = [PLWindowManager shared];
+    if (wm.hasManagedScenes) {
+        id mutableSettings = [settings mutableCopy];
+        if (mutableSettings && [wm adjustSettings:mutableSettings forScene:self]) {
+            %orig(mutableSettings, context, completion);
+            return;
+        }
+    }
+    %orig;
 }
 %end
 %end
 
 %ctor {
-    if (access(EP_OFF_FILE, F_OK) == 0) return; // твик отключён защитой
+    if (access(PL_OFF_FILE, F_OK) == 0) return; // твик отключён защитой
     int fails = 0;
-    FILE *f = fopen(EP_GUARD_FILE, "r");
+    FILE *f = fopen(PL_GUARD_FILE, "r");
     if (f) { if (fscanf(f, "%d", &fails) != 1) fails = 1; fclose(f); }
-    if (fails >= kEPMaxFails) {
-        unlink(EP_GUARD_FILE);
-        int fd = open(EP_OFF_FILE, O_CREAT | O_WRONLY, 0644);
+    if (fails >= kPLMaxFails) {
+        unlink(PL_GUARD_FILE);
+        int fd = open(PL_OFF_FILE, O_CREAT | O_WRONLY, 0644);
         if (fd >= 0) close(fd);
         return;
     }
-    f = fopen(EP_GUARD_FILE, "w"); // счётчик пишется до установки хуков
+    f = fopen(PL_GUARD_FILE, "w"); // счётчик пишется до установки хуков
     if (f) { fprintf(f, "%d", fails + 1); fclose(f); }
     %init;
+    // Приватный API FrontBoard: хук ставится, только если сигнатура на этой версии iOS совпала
+    Class fb = objc_getClass("FBScene");
+    if (fb && class_getInstanceMethod(fb, NSSelectorFromString(@"updateSettings:withTransitionContext:completion:"))) {
+        %init(PLSceneGuard);
+    }
     // «Солнце» есть только на iOS 18+: хук ставится, если метод существует
     Class im = objc_getClass("SBHIconManager");
     if (im && class_getInstanceMethod(im, NSSelectorFromString(@"toggleHomeScreenWallpaperDim:"))) {
-        %init(EPWallpaperSun);
+        %init(PLWallpaperSun);
     }
     // Приватный API: хук ставится, только если класс и метод существуют
     Class gm = objc_getClass("SBFluidSwitcherGestureManager");
     if (gm && class_getInstanceMethod(gm, NSSelectorFromString(@"grabberTongueBeganPulling:withDistance:andVelocity:andGesture:"))) {
-        %init(EPHomeBarGesture);
+        %init(PLHomeBarGesture);
     } else if (gm && class_getInstanceMethod(gm, NSSelectorFromString(@"grabberTongueBeganPulling:withDistance:andVelocity:"))) {
-        %init(EPHomeBarPlain);
+        %init(PLHomeBarPlain);
     }
 }
