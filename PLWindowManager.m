@@ -324,7 +324,9 @@ static UIView *PLMakeZone(NSString *symbol) {
     UIView *_divider;
     UIEdgeInsets _safe;
     CGFloat _ratio, _panStart, _lastSnap;
-    BOOL _swapping, _closing;
+    BOOL _swapping, _closing, _lockHidden;
+    UIView *_shield;            // снимок первого окна на время запуска второго
+    PLSceneSlot *_shieldSlot;
     NSUInteger _epoch; // инвалидирует отложенные ожидания сцены при закрытии Split
 }
 
@@ -441,6 +443,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     [self applyLayout];
     // Передняя сцена регистрируется ДО запуска: хук FBScene не даст SpringBoard перевести её в фон
     [self commitLayout];
+    [self beginShieldOverSlot:fs]; // снимок до запуска: SpringBoard на старте второго приложения красит первое чёрным
     PLLaunch(bid);
     [self awaitSceneForSlot:ns epoch:_epoch tries:kPLSceneTries];
     _splitWin.alpha = 0;
@@ -457,6 +460,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     _slots[idx] = ns;
     [_splitWin.rootViewController.view insertSubview:ns.container belowSubview:_divider];
     [self applyLayout];
+    [self beginShieldOverSlot:other];
     PLLaunch(bid);
     [self awaitSceneForSlot:ns epoch:_epoch tries:kPLSceneTries];
 }
@@ -494,6 +498,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         s.scene = scene; s.presenter = pres; s.presView = pv;
         pv.alpha = 0; [s.container insertSubview:pv atIndex:0];
         [self commitLayout]; // регистрирует сцену и задаёт размер её половины
+        [self wakeFirstAfterEmbed];
         [UIView animateWithDuration:0.25 animations:^{ pv.alpha = 1; s.placeholder.alpha = 0; }
                          completion:^(BOOL f) { [s.placeholder removeFromSuperview]; s.placeholder = nil; }];
         return;
@@ -582,7 +587,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 - (BOOL)adjustSettings:(id)m forScene:(id)scene {
     PLSceneSlot *s = _managed[[scene identifier]];
     if (!s) return NO;
-    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width, s.sceneSize.height), s.sceneInsets, YES);
+    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width, s.sceneSize.height), s.sceneInsets, !_lockHidden); // при блокировке foreground не форсируем
     return YES;
 }
 
@@ -656,6 +661,68 @@ static UIView *PLMakeZone(NSString *symbol) {
 }
 - (void)setDividerCenterY:(CGFloat)y { _divider.center = CGPointMake(_divider.center.x, y); }
 
+#pragma mark Блокировка экрана и «пробуждение» окон
+
+// Блокировка не закрывает Split: окно прячется, презентеры отдыхают, раскладка и пропорции сохраняются
+- (void)handleDeviceLocked:(BOOL)locked {
+    if (!_splitWin) return;
+    if (locked) {
+        if (_lockHidden) return;
+        _lockHidden = YES; // с этого момента хук не удерживает сцены в foreground
+        for (PLSceneSlot *s in _slots) PLCall(s.presenter, @"deactivate");
+        _splitWin.hidden = YES;
+        return;
+    }
+    if (!_lockHidden) return;
+    _lockHidden = NO;
+    _splitWin.hidden = NO;
+    for (PLSceneSlot *s in _slots) {
+        PLCall(s.presenter, @"activate");
+        if (s.scene) [self pokeScene:s]; // foreground = YES и текущий frame каждой половины
+    }
+}
+
+// На рабочем столе нет переднего приложения; при разблокировке SpringBoard может на миг показать его заново
+- (void)dismissSplitIfHome {
+    if (!_splitWin || _lockHidden || PLFrontBundleID()) return;
+    [self dismissSplitAnimated:NO];
+}
+
+// Принудительное пробуждение сцены: деактивация и активация презентера + свежие настройки foreground и frame
+- (void)wakeSlot:(PLSceneSlot *)s {
+    if (!s.scene || !s.presenter) return;
+    PLCall(s.presenter, @"deactivate");
+    PLCall(s.presenter, @"activate");
+    [self pokeScene:s];
+}
+
+// Мгновенный снимок первого окна держится поверх, пока SpringBoard переключает передний план на второе приложение
+- (void)beginShieldOverSlot:(PLSceneSlot *)first {
+    [_shield removeFromSuperview];
+    UIView *snap = [first.container snapshotViewAfterScreenUpdates:NO];
+    if (!snap) { _shield = nil; _shieldSlot = nil; return; }
+    snap.frame = first.container.frame;
+    snap.clipsToBounds = YES; snap.layer.cornerRadius = kPLWinCorner; snap.layer.cornerCurve = kCACornerCurveContinuous;
+    [_splitWin.rootViewController.view insertSubview:snap belowSubview:_divider];
+    _shield = snap; _shieldSlot = first;
+}
+
+// Вторая сцена встроена: будим первую сразу, через 0.08 и 0.3 с, затем растворяем снимок
+- (void)wakeFirstAfterEmbed {
+    PLSceneSlot *first = _shieldSlot; UIView *shield = _shield;
+    if (!first || !shield) return;
+    _shield = nil; _shieldSlot = nil;
+    NSUInteger ep = _epoch;
+    __weak typeof(self) weakSelf = self;
+    void (^wake)(void) = ^{ typeof(self) s = weakSelf; if (s && s->_epoch == ep) [s wakeSlot:first]; };
+    wake();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), wake);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        wake();
+        [UIView animateWithDuration:0.25 animations:^{ shield.alpha = 0; } completion:^(BOOL f) { [shield removeFromSuperview]; }];
+    });
+}
+
 #pragma mark Закрытие окон
 
 // Выдавленное окно уходит, оставшееся разворачивается на весь экран
@@ -693,6 +760,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Полная выгрузка: после этого от Split не остаётся ни окон, ни вью, ни презентеров
 - (void)teardownAnimated:(BOOL)animated {
     _epoch++;
+    [_shield removeFromSuperview]; _shield = nil; _shieldSlot = nil; _lockHidden = NO;
     UIWindow *w = _splitWin;
     NSArray<PLSceneSlot *> *left = [_slots copy];
     _splitWin = nil; _divider = nil; _slots = nil; _swapping = NO; _closing = NO;
