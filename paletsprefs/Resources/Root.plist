@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>title</key>
-	<string>EdgePanel</string>
+	<string>Palets</string>
 	<key>items</key>
 	<array>
 		<dict>
@@ -18,13 +18,13 @@
 			<key>label</key>
 			<string>Enable Panel</string>
 			<key>defaults</key>
-			<string>com.ilya.edgepanel</string>
+			<string>com.ilka.palets</string>
 			<key>key</key>
 			<string>enabled</string>
 			<key>default</key>
 			<true/>
 			<key>PostNotification</key>
-			<string>com.ilya.edgepanel/prefschanged</string>
+			<string>com.ilka.palets/prefschanged</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -38,13 +38,13 @@
 			<key>label</key>
 			<string>Theme</string>
 			<key>defaults</key>
-			<string>com.ilya.edgepanel</string>
+			<string>com.ilka.palets</string>
 			<key>key</key>
 			<string>theme</string>
 			<key>default</key>
 			<integer>0</integer>
 			<key>PostNotification</key>
-			<string>com.ilya.edgepanel/prefschanged</string>
+			<string>com.ilka.palets/prefschanged</string>
 			<key>detail</key>
 			<string>PSListItemsController</string>
 			<key>validValues</key>
@@ -70,13 +70,13 @@
 			<key>label</key>
 			<string>Large Icons</string>
 			<key>defaults</key>
-			<string>com.ilya.edgepanel</string>
+			<string>com.ilka.palets</string>
 			<key>key</key>
 			<string>largeIcons</string>
 			<key>default</key>
 			<false/>
 			<key>PostNotification</key>
-			<string>com.ilya.edgepanel/prefschanged</string>
+			<string>com.ilka.palets/prefschanged</string>
 			<key>id</key>
 			<string>LARGE_ICONS_CELL</string>
 		</dict>
@@ -94,13 +94,13 @@
 			<key>label</key>
 			<string>Dark from</string>
 			<key>defaults</key>
-			<string>com.ilya.edgepanel</string>
+			<string>com.ilka.palets</string>
 			<key>key</key>
 			<string>darkStart</string>
 			<key>default</key>
 			<string>21:00</string>
 			<key>PostNotification</key>
-			<string>com.ilya.edgepanel/prefschanged</string>
+			<string>com.ilka.palets/prefschanged</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -108,13 +108,13 @@
 			<key>label</key>
 			<string>Light from</string>
 			<key>defaults</key>
-			<string>com.ilya.edgepanel</string>
+			<string>com.ilka.palets</string>
 			<key>key</key>
 			<string>darkEnd</string>
 			<key>default</key>
 			<string>07:00</string>
 			<key>PostNotification</key>
-			<string>com.ilya.edgepanel/prefschanged</string>
+			<string>com.ilka.palets/prefschanged</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -128,13 +128,13 @@
 			<key>label</key>
 			<string>Height</string>
 			<key>defaults</key>
-			<string>com.ilya.edgepanel</string>
+			<string>com.ilka.palets</string>
 			<key>key</key>
 			<string>stripHeight</string>
 			<key>default</key>
 			<real>68.0</real>
 			<key>PostNotification</key>
-			<string>com.ilya.edgepanel/prefschanged</string>
+			<string>com.ilka.palets/prefschanged</string>
 			<key>min</key>
 			<real>40.0</real>
 			<key>max</key>
@@ -154,13 +154,13 @@
 			<key>label</key>
 			<string>Width</string>
 			<key>defaults</key>
-			<string>com.ilya.edgepanel</string>
+			<string>com.ilka.palets</string>
 			<key>key</key>
 			<string>stripWidth</string>
 			<key>default</key>
 			<real>4.5</real>
 			<key>PostNotification</key>
-			<string>com.ilya.edgepanel/prefschanged</string>
+			<string>com.ilka.palets/prefschanged</string>
 			<key>min</key>
 			<real>4.0</real>
 			<key>max</key>
@@ -180,13 +180,13 @@
 			<key>label</key>
 			<string>Visibility</string>
 			<key>defaults</key>
-			<string>com.ilya.edgepanel</string>
+			<string>com.ilka.palets</string>
 			<key>key</key>
 			<string>stripAlpha</string>
 			<key>default</key>
 			<real>0.55</real>
 			<key>PostNotification</key>
-			<string>com.ilya.edgepanel/prefschanged</string>
+			<string>com.ilka.palets/prefschanged</string>
 			<key>min</key>
 			<real>0.2</real>
 			<key>max</key>
