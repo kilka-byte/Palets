@@ -739,6 +739,7 @@ static BOOL PLTrimLandscape(void) {
 @property (nonatomic, copy) NSString *dragBID; // иконка, которую сейчас держит палец
 @property (nonatomic, assign) BOOL dragOut;    // палец вышел за границу меню: иконка оторвана
 @property (nonatomic, weak) UICollectionView *dragSource;
+@property (nonatomic, assign) CGPoint dragStart; // точка начала удержания (для сетки)
 @property (nonatomic, strong) id sceneObserver;
 + (instancetype)shared;
 - (void)start;
@@ -938,7 +939,10 @@ static BOOL PLTrimLandscape(void) {
 - (void)applyState {
     BOOL visible = self.enabled && !self.asleep && !self.landscape;
     self.window.hidden = !visible;
-    if (!visible) { [self collapseNow]; [[PLWindowManager shared] dismissSplitAnimated:NO]; } // блокировка, выключение, ландшафт
+    if (!visible) [self collapseNow];
+    // Блокировка Split не закрывает: он прячется и возвращается. Закрывают только выключение твика и ландшафт
+    if (!self.enabled || self.landscape) [[PLWindowManager shared] dismissSplitAnimated:NO];
+    else [[PLWindowManager shared] handleDeviceLocked:self.asleep];
 }
 // Размер значков рабочего стола изменился — перестраиваем открытое меню
 - (void)syncHomeLayout {
@@ -1147,7 +1151,7 @@ static BOOL PLTrimLandscape(void) {
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(reorder:)];
     lp.minimumPressDuration = 0.25; lp.name = @"pl.reorder"; lp.delegate = self;
     [self.pinned addGestureRecognizer:lp];
-    [self attachDragTo:self.pinned];
+    [self attachDragTo:self.pinned duration:0.3];
     // Кнопки «редактировать» и «все приложения»
     self.editB = [UIButton buttonWithType:UIButtonTypeSystem]; self.editB.clipsToBounds = YES;
     [self.editB addTarget:self action:@selector(toggleEdit) forControlEvents:UIControlEventTouchUpInside];
@@ -1328,7 +1332,7 @@ static BOOL PLTrimLandscape(void) {
     self.grid.backgroundColor = UIColor.clearColor; self.grid.dataSource = self; self.grid.delegate = self;
     self.grid.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     [self.grid registerClass:PLCell.class forCellWithReuseIdentifier:@"c"];
-    [self attachDragTo:self.grid];
+    [self attachDragTo:self.grid duration:0.22]; // в сетке реагируем быстрее
     for (UIView *v in @[tf, self.cardCaption, self.grid]) [self.card.contentView addSubview:v];
     [[self root] addSubview:self.card];
     [self refreshItems]; // сразу из кэша
@@ -1502,9 +1506,9 @@ static BOOL PLTrimLandscape(void) {
     wm.effectProvider = ^UIVisualEffect *{ return PLGlassEffect(); };
     wm.shapeStyler = ^(UIVisualEffectView *v, CGFloat r) { PLStyle(v, r); };
 }
-- (void)attachDragTo:(UICollectionView *)cv {
+- (void)attachDragTo:(UICollectionView *)cv duration:(NSTimeInterval)duration {
     UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(iconDrag:)];
-    g.minimumPressDuration = 0.3; g.allowableMovement = 12; g.name = @"pl.drag"; g.delegate = self;
+    g.minimumPressDuration = duration; g.allowableMovement = 12; g.name = @"pl.drag"; g.delegate = self;
     [cv addGestureRecognizer:g];
 }
 // Расстояние от точки до меню (панель + карточка); 0 внутри
@@ -1523,12 +1527,15 @@ static BOOL PLTrimLandscape(void) {
         NSIndexPath *ip = [cv indexPathForItemAtPoint:[g locationInView:cv]];
         if (!ip || self.editing) { g.enabled = NO; g.enabled = YES; return; }
         self.dragBID = cv == self.pinned ? self.apps[ip.item] : self.items[ip.item][@"id"];
-        self.dragSource = cv; self.dragOut = NO;
+        self.dragSource = cv; self.dragOut = NO; self.dragStart = p;
         cv.scrollEnabled = NO; // палец не должен листать список под собой
     } else if (g.state == UIGestureRecognizerStateChanged) {
         if (!self.dragBID) return;
         if (self.dragOut) { [[PLWindowManager shared] updateDragToPoint:p]; return; }
-        if ([self distanceFromMenu:p] <= kPLDragTear) return;
+        // Панель: выход за границу меню > 24 pt. Сетка занимает почти весь экран, поэтому там считаем сдвиг от точки нажатия > 20 pt
+        BOOL isGrid = cv == self.grid;
+        if (isGrid ? hypot(p.x - self.dragStart.x, p.y - self.dragStart.y) <= 20 : [self distanceFromMenu:p] <= kPLDragTear) return;
+        if (isGrid) { cv.panGestureRecognizer.enabled = NO; cv.panGestureRecognizer.enabled = YES; } // обрываем уже начатую прокрутку
         self.dragOut = [[PLWindowManager shared] beginDragWithBundleID:self.dragBID icon:PLIcon(self.dragBID, kPLDragIconSize)
                                                               iconSize:kPLDragIconSize atPoint:p];
         if (self.dragOut) [self retractMenuForDrag];
@@ -1578,7 +1585,7 @@ static BOOL PLTrimLandscape(void) {
     [[PLController shared] orientationChanged];
     [[PLController shared] syncStyle];
     [[PLController shared] syncHomeLayout];
-    [[PLWindowManager shared] dismissSplitAnimated:NO]; // рабочий стол на экране: Split закрывается
+    [[PLWindowManager shared] dismissSplitIfHome]; // только если это действительно рабочий стол
 }
 %end
 
