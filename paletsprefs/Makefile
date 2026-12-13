@@ -7,7 +7,7 @@ BUNDLE_NAME = PaletsPrefs
 
 PaletsPrefs_FILES = EPRootListController.m
 PaletsPrefs_FRAMEWORKS = UIKit
-PaletsPrefs_PRIVATE_FRAMEWORKS = Preferences
+PaletsPrefs_EXTRA_FRAMEWORKS = Preferences
 PaletsPrefs_INSTALL_PATH = /Library/PreferenceBundles
 PaletsPrefs_CFLAGS = -fobjc-arc
 
