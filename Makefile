@@ -5,11 +5,12 @@ INSTALL_TARGET_PROCESSES = SpringBoard
 
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = EdgePanel
-EdgePanel_FILES = Tweak.x
-EdgePanel_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-EdgePanel_FRAMEWORKS = UIKit
+TWEAK_NAME = Palets
+# Оконный менеджер вынесен в отдельный модуль, Tweak.x остаётся тонким
+Palets_FILES = Tweak.x PLWindowManager.m
+Palets_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+Palets_FRAMEWORKS = UIKit
 
 include $(THEOS_MAKE_PATH)/tweak.mk
-SUBPROJECTS += edgepanelprefs
+SUBPROJECTS += paletsprefs
 include $(THEOS_MAKE_PATH)/aggregate.mk
