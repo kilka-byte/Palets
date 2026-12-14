@@ -139,6 +139,17 @@ static PLSplitFrames PLSplitLayout(CGSize b, UIEdgeInsets s, CGFloat ratio) {
     return f;
 }
 
+// Иконка приложения 64×64 для заглушки слота и матовой карточки-щита
+static UIImageView *PLIconView(NSString *bid) {
+    UIImage *icon = nil;
+    if ([UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)])
+        icon = ((UIImage *(*)(id, SEL, id, int, CGFloat))objc_msgSend)(UIImage.class, @selector(_applicationIconImageForBundleIdentifier:format:scale:), bid, 2, UIScreen.mainScreen.scale);
+    UIImageView *iv = [[UIImageView alloc] initWithImage:icon];
+    iv.bounds = CGRectMake(0, 0, 64, 64); iv.layer.cornerRadius = 14.4; iv.layer.cornerCurve = kCACornerCurveContinuous; iv.clipsToBounds = YES;
+    iv.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+    return iv;
+}
+
 #pragma mark - Корневой контроллер окон менеджера
 
 @interface PLWMRootViewController : UIViewController
@@ -305,6 +316,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 @property (nonatomic, strong, nullable) UIImageView *placeholder;
 @property (nonatomic, assign) CGSize sceneSize;
 @property (nonatomic, assign) UIEdgeInsets sceneInsets;
+@property (nonatomic, assign) CGSize lastPoke; // размер, который FrontBoard уже получил (для принудительной перерисовки)
 @end
 @implementation PLSceneSlot
 @end
@@ -325,7 +337,9 @@ static UIView *PLMakeZone(NSString *symbol) {
     UIEdgeInsets _safe;
     CGFloat _ratio, _panStart, _lastSnap;
     BOOL _swapping, _closing, _lockHidden;
-    UIView *_shield;            // снимок первого окна на время запуска второго
+    UIView *_shield;            // матовая карточка поверх первого окна на время запуска второго
+    NSUInteger _wakeSeq;        // уникальные идентификаторы пересозданных презентеров
+    BOOL _microShift;           // на время одной отправки настроек frame сужается на 0.5 pt
     PLSceneSlot *_shieldSlot;
     NSUInteger _epoch; // инвалидирует отложенные ожидания сцены при закрытии Split
 }
@@ -477,12 +491,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 
 // Пока сцена нового приложения не создана, слот показывает его иконку
 - (void)showPlaceholderInSlot:(PLSceneSlot *)s {
-    UIImage *icon = nil;
-    if ([UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)])
-        icon = ((UIImage *(*)(id, SEL, id, int, CGFloat))objc_msgSend)(UIImage.class, @selector(_applicationIconImageForBundleIdentifier:format:scale:), s.bid, 2, UIScreen.mainScreen.scale);
-    UIImageView *iv = [[UIImageView alloc] initWithImage:icon];
-    iv.bounds = CGRectMake(0, 0, 64, 64); iv.layer.cornerRadius = 14.4; iv.layer.cornerCurve = kCACornerCurveContinuous; iv.clipsToBounds = YES;
-    iv.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+    UIImageView *iv = PLIconView(s.bid);
     s.placeholder = iv;
     [s.container addSubview:iv];
 }
@@ -540,12 +549,20 @@ static UIView *PLMakeZone(NSString *symbol) {
     [root addSubview:_divider];
 }
 
+// Внешние края окон плоские (у статус-бара и Home Bar нет чёрных углов), скруглён только край у разделителя
+- (void)applyCorners {
+    if (_slots.count != 2) return;
+    _slots[0].container.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner; // верхнее: нижние углы
+    _slots[1].container.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner; // нижнее: верхние углы
+}
+
 // Раскладка без анимации: вызывается и во время жеста
 - (void)applyLayout {
     if (!_splitWin || _slots.count != 2) return;
     CGSize b = _splitWin.rootViewController.view.bounds.size;
     PLSplitFrames f = PLSplitLayout(b, _safe, _ratio);
     PLSceneSlot *t = _slots[0], *bm = _slots[1];
+    [self applyCorners];
     t.container.transform = bm.container.transform = CGAffineTransformIdentity;
     t.container.frame = f.top; bm.container.frame = f.bottom;
     _divider.center = CGPointMake(b.width / 2, CGRectGetMidY(f.gap));
@@ -576,10 +593,18 @@ static UIView *PLMakeZone(NSString *symbol) {
 }
 
 - (void)pokeScene:(PLSceneSlot *)s {
-    id m = [[s.scene settings] mutableCopy];
-    if (!m) return;
-    [self adjustSettings:m forScene:s.scene];
-    [s.scene updateSettings:m withTransitionContext:nil completion:nil];
+    if (!s.scene) return;
+    void (^send)(void) = ^{
+        id m = [[s.scene settings] mutableCopy];
+        if (!m) return;
+        [self adjustSettings:m forScene:s.scene]; // хук FBScene применяет то же самое, поэтому микро-сдвиг задаётся флагом
+        [s.scene updateSettings:m withTransitionContext:nil completion:nil];
+    };
+    // FrontBoard отбрасывает updateSettings: без изменения frame, и процесс не перерисовывается.
+    // Если размер не менялся, сначала отправляем frame на 0.5 pt уже, затем точный
+    if (CGSizeEqualToSize(s.lastPoke, s.sceneSize)) { _microShift = YES; send(); _microShift = NO; }
+    send();
+    s.lastPoke = s.sceneSize;
 }
 
 // Хук FBScene прогоняет через этот метод каждое обновление настроек управляемой сцены,
@@ -587,7 +612,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 - (BOOL)adjustSettings:(id)m forScene:(id)scene {
     PLSceneSlot *s = _managed[[scene identifier]];
     if (!s) return NO;
-    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width, s.sceneSize.height), s.sceneInsets, !_lockHidden); // при блокировке foreground не форсируем
+    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width - (_microShift ? 0.5 : 0), s.sceneSize.height), s.sceneInsets, !_lockHidden); // при блокировке foreground не форсируем
     return YES;
 }
 
@@ -640,23 +665,31 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLHaptic(UIImpactFeedbackStyleMedium);
     PLSceneSlot *a = _slots[0], *b = _slots[1];
     CGFloat newRatio = 1 - _ratio;
-    CGSize sz = _splitWin.rootViewController.view.bounds.size;
-    PLSplitFrames nf = PLSplitLayout(sz, _safe, newRatio);
-    a.container.transform = CGAffineTransformMakeScale(0.94, 0.94); // верхнее окно стартует чуть меньше
-    [_splitWin.rootViewController.view bringSubviewToFront:a.container];
-    [_splitWin.rootViewController.view bringSubviewToFront:_divider];
+    UIView *root = _splitWin.rootViewController.view;
+    PLSplitFrames nf = PLSplitLayout(root.bounds.size, _safe, newRatio);
+
+    // Сначала новая раскладка уходит в сцены: приложения перестраиваются под конечные размеры ДО анимации,
+    // поэтому в конце жеста ничего не пересчитывается и скачка нет
+    _slots = [@[b, a] mutableCopy]; _ratio = newRatio;
+    [self applyCorners]; // окна поменялись местами: плоские и скруглённые края тоже
+    b.sceneSize = nf.top.size;    b.sceneInsets = UIEdgeInsetsMake(_safe.top, 0, 0, 0);
+    a.sceneSize = nf.bottom.size; a.sceneInsets = UIEdgeInsetsMake(0, 0, _safe.bottom, 0);
+    b.presView.frame = CGRectMake(0, 0, b.sceneSize.width, b.sceneSize.height); // картинка сразу в конечном размере, контейнер её лишь обрезает
+    a.presView.frame = CGRectMake(0, 0, a.sceneSize.width, a.sceneSize.height);
+    [self pokeScene:b]; [self pokeScene:a]; // не commitLayout: он взял бы размеры из ещё не анимированных контейнеров
+
+    [root bringSubviewToFront:a.container];
+    [root bringSubviewToFront:_divider];
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.84 initialSpringVelocity:0 options:0 animations:^{
-        a.container.transform = CGAffineTransformIdentity; // порядок важен: frame задаётся без активного transform
-        a.container.frame = nf.bottom;
-        b.container.frame = nf.top;
+    // Только center и bounds: ни transform, ни frame, поэтому пружина не борется сама с собой
+    [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0 options:0 animations:^{
+        a.container.bounds = CGRectMake(0, 0, nf.bottom.size.width, nf.bottom.size.height);
+        a.container.center = CGPointMake(CGRectGetMidX(nf.bottom), CGRectGetMidY(nf.bottom));
+        b.container.bounds = CGRectMake(0, 0, nf.top.size.width, nf.top.size.height);
+        b.container.center = CGPointMake(CGRectGetMidX(nf.top), CGRectGetMidY(nf.top));
         [weakSelf setDividerCenterY:CGRectGetMidY(nf.gap)];
     } completion:^(BOOL f) {
-        typeof(self) s = weakSelf; if (!s) return;
-        s->_slots = [@[b, a] mutableCopy]; s->_ratio = newRatio;
-        [s applyLayout];
-        [s commitLayout]; // frame обеих сцен обновляются синхронно после анимации
-        s->_swapping = NO;
+        typeof(self) s = weakSelf; if (s) s->_swapping = NO; // раскладка и сцены уже в конечном состоянии
     }];
 }
 - (void)setDividerCenterY:(CGFloat)y { _divider.center = CGPointMake(_divider.center.x, y); }
@@ -690,21 +723,36 @@ static UIView *PLMakeZone(NSString *symbol) {
 
 // Принудительное пробуждение сцены: деактивация и активация презентера + свежие настройки foreground и frame
 - (void)wakeSlot:(PLSceneSlot *)s {
-    if (!s.scene || !s.presenter) return;
-    PLCall(s.presenter, @"deactivate");
-    PLCall(s.presenter, @"activate");
+    if (!s.scene) return;
+    // SpringBoard отвязал старый презентер от композитинга: создаём новый с уникальным id и только потом убираем старый
+    id fresh = PLCreatePresenter(s.scene, [NSString stringWithFormat:@"com.ilka.palets.slot.%lu", (unsigned long)(++_wakeSeq)]);
+    UIView *fv = PLPresenterView(fresh);
+    if (fv) {
+        UIView *old = s.presView;
+        [s.container insertSubview:fv atIndex:0]; // под карточкой-щитом
+        PLDestroyPresenter(s.presenter);
+        [old removeFromSuperview];
+        s.presenter = fresh; s.presView = fv;
+        NSUInteger idx = [_slots indexOfObject:s];
+        if (idx != NSNotFound) [self anchorSlot:s atTop:idx == 0];
+    } else {
+        PLDestroyPresenter(fresh); // не вышло: остаётся прежний презентер
+    }
     [self pokeScene:s];
 }
 
 // Мгновенный снимок первого окна держится поверх, пока SpringBoard переключает передний план на второе приложение
 - (void)beginShieldOverSlot:(PLSceneSlot *)first {
     [_shield removeFromSuperview];
-    UIView *snap = [first.container snapshotViewAfterScreenUpdates:NO];
-    if (!snap) { _shield = nil; _shieldSlot = nil; return; }
-    snap.frame = first.container.frame;
-    snap.clipsToBounds = YES; snap.layer.cornerRadius = kPLWinCorner; snap.layer.cornerCurve = kCACornerCurveContinuous;
-    [_splitWin.rootViewController.view insertSubview:snap belowSubview:_divider];
-    _shield = snap; _shieldSlot = first;
+    // snapshotViewAfterScreenUpdates: на слое чужого процесса в iOS 18 возвращает пустоту, поэтому вместо снимка матовая карточка с иконкой
+    UIView *card = [[UIView alloc] initWithFrame:first.container.bounds];
+    card.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    card.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
+    UIImageView *iv = PLIconView(first.bid);
+    iv.center = CGPointMake(CGRectGetMidX(card.bounds), CGRectGetMidY(card.bounds));
+    [card addSubview:iv];
+    [first.container addSubview:card]; // внутри контейнера: следует за его размером при любой раскладке
+    _shield = card; _shieldSlot = first;
 }
 
 // Вторая сцена встроена: будим первую сразу, через 0.08 и 0.3 с, затем растворяем снимок
@@ -715,9 +763,9 @@ static UIView *PLMakeZone(NSString *symbol) {
     NSUInteger ep = _epoch;
     __weak typeof(self) weakSelf = self;
     void (^wake)(void) = ^{ typeof(self) s = weakSelf; if (s && s->_epoch == ep) [s wakeSlot:first]; };
-    wake();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), wake);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    wake(); // сразу после встраивания второй сцены
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), wake);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         wake();
         [UIView animateWithDuration:0.25 animations:^{ shield.alpha = 0; } completion:^(BOOL f) { [shield removeFromSuperview]; }];
     });
