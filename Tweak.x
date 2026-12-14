@@ -650,6 +650,26 @@ static BOOL PLTrimLandscape(void) {
     return UIDeviceOrientationIsLandscape(UIDevice.currentDevice.orientation);
 }
 
+// Альбомная интерфейсная ориентация для Split View (для портрета вызывается UIInterfaceOrientationPortrait напрямую)
+static UIInterfaceOrientation PLLandscapeOrientation(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    SEL s = NSSelectorFromString(@"activeInterfaceOrientation");
+    if ([app respondsToSelector:s]) {
+        UIInterfaceOrientation o = (UIInterfaceOrientation)((NSInteger (*)(id, SEL))objc_msgSend)(app, s);
+        if (UIInterfaceOrientationIsLandscape(o)) return o;
+    }
+    for (UIScene *c in app.connectedScenes) {
+        if (![c isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *ws = (UIWindowScene *)c;
+        if (ws.screen == UIScreen.mainScreen && UIInterfaceOrientationIsLandscape(ws.interfaceOrientation)) return ws.interfaceOrientation;
+    }
+    // Ориентация устройства и интерфейса зеркальны: устройство LandscapeLeft = интерфейс LandscapeRight
+    UIDeviceOrientation d = UIDevice.currentDevice.orientation;
+    if (d == UIDeviceOrientationLandscapeLeft) return UIInterfaceOrientationLandscapeRight;
+    if (d == UIDeviceOrientationLandscapeRight) return UIInterfaceOrientationLandscapeLeft;
+    return UIInterfaceOrientationLandscapeRight;
+}
+
 #pragma mark - PLWindow
 
 @interface PLWindow : UIWindow
@@ -940,8 +960,8 @@ static BOOL PLTrimLandscape(void) {
     BOOL visible = self.enabled && !self.asleep && !self.landscape;
     self.window.hidden = !visible;
     if (!visible) [self collapseNow];
-    // Блокировка Split не закрывает: он прячется и возвращается. Закрывают только выключение твика и ландшафт
-    if (!self.enabled || self.landscape) [[PLWindowManager shared] dismissSplitAnimated:NO];
+    // Блокировка и поворот Split не закрывают. Закрывает только выключение твика; в альбоме прячется лишь полоска Palets
+    if (!self.enabled) [[PLWindowManager shared] dismissSplitAnimated:NO];
     else [[PLWindowManager shared] handleDeviceLocked:self.asleep];
 }
 // Размер значков рабочего стола изменился — перестраиваем открытое меню
@@ -960,11 +980,12 @@ static BOOL PLTrimLandscape(void) {
     if (!self.window) return;
     if (PLTrimLandscape()) { // ландшафт: мгновенно сворачиваемся и прячем окно
         [self collapseNow];
-        [[PLWindowManager shared] dismissSplitAnimated:NO]; // Split работает только в портрете
+        [[PLWindowManager shared] updateForOrientation:PLLandscapeOrientation()]; // Split разворачивается на лево/право, а не закрывается
         self.landscape = YES;
         self.window.hidden = YES;
         return;
     }
+    [[PLWindowManager shared] updateForOrientation:UIInterfaceOrientationPortrait];
     // Портрет: состояние восстанавливается всегда, анимация — только если были скрыты
     BOOL comeback = self.landscape || self.window.hidden;
     BOOL visible = self.enabled && !self.asleep;
