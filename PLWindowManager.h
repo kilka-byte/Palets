@@ -43,6 +43,8 @@ typedef NS_ENUM(NSInteger, PLDropZone) { PLDropZoneNone = 0, PLDropZoneTop = 1, 
 - (void)dismissSplitAnimated:(BOOL)animated;
 // Закрыть Split, только если на экране рабочий стол (хук SBIconController не должен ломать тандем при разблокировке)
 - (void)dismissSplitIfHome;
+// Смена ориентации (из Tweak.x). Split перестраивается с вертикального разделителя на горизонтальный и обратно, без закрытия
+- (void)updateForOrientation:(UIInterfaceOrientation)orientation;
 // Блокировка/разблокировка: Split прячется и возвращается в том же виде, без закрытия
 - (void)handleDeviceLocked:(BOOL)locked;
 
