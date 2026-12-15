@@ -14,6 +14,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)updateSettings:(id)settings withTransitionContext:(nullable id)context completion:(nullable id)completion;
 @end
 
+// Диагностический лог: /var/mobile/Library/Caches/pl_debug.log (ротация 100 КБ, пишется только по событиям)
+FOUNDATION_EXPORT void PLDebugLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+
 typedef NS_ENUM(NSInteger, PLDropZone) { PLDropZoneNone = 0, PLDropZoneTop = 1, PLDropZoneBottom = 2 };
 
 @interface PLWindowManager : NSObject
@@ -29,6 +32,7 @@ typedef NS_ENUM(NSInteger, PLDropZone) { PLDropZoneNone = 0, PLDropZoneTop = 1, 
 @property (nonatomic, readonly) BOOL dragActive;        // палец тянет иконку
 @property (nonatomic, readonly) BOOL splitActive;       // на экране два окна
 @property (nonatomic, readonly) BOOL hasManagedScenes;  // быстрая проверка для хука FBScene
+@property (nonatomic, readonly) BOOL splitLandscape;    // Split сейчас перестроен под альбом
 
 #pragma mark Drag & Drop (координаты: окно твика = экран, портрет)
 
@@ -50,6 +54,8 @@ typedef NS_ENUM(NSInteger, PLDropZone) { PLDropZoneNone = 0, PLDropZoneTop = 1, 
 
 // Вызывается хуком FBScene.updateSettings: для управляемых сцен принудительно задаёт frame, safeArea и foreground
 - (BOOL)adjustSettings:(id)mutableSettings forScene:(id)scene;
+// Сцена сейчас встроена в Split (хуки и определение ориентации не должны принимать её настройки за системные)
+- (BOOL)isManagedScene:(id)scene;
 
 @end
 
