@@ -623,6 +623,7 @@ static BOOL PLFrontAppLandscape(void) {
         id settings = PLGet(scene, @"settings");
         SEL fg = NSSelectorFromString(@"isForeground"), ori = NSSelectorFromString(@"interfaceOrientation");
         if (![sid containsString:bid] || ![settings respondsToSelector:fg] || ![settings respondsToSelector:ori]) return;
+        if ([[PLWindowManager shared] isManagedScene:scene]) return; // Split сам задаёт этим сценам ориентацию
         if (!((BOOL (*)(id, SEL))objc_msgSend)(settings, fg)) return;
         NSInteger o = ((NSInteger (*)(id, SEL))objc_msgSend)(settings, ori);
         if (UIInterfaceOrientationIsLandscape((UIInterfaceOrientation)o)) { land = YES; *stop = YES; }
@@ -633,6 +634,15 @@ static BOOL PLFrontAppLandscape(void) {
 
 // Ландшафт по любому из источников
 static BOOL PLTrimLandscape(void) {
+    PLWindowManager *wm = [PLWindowManager shared];
+    if (wm.splitActive) {
+        // Сцены Split принудительно держат свою ориентацию, поэтому активная сцена ничего не говорит: решает устройство.
+        // Лежит на столе (FaceUp/FaceDown) или неизвестно: остаёмся в текущей раскладке
+        UIDeviceOrientation d = UIDevice.currentDevice.orientation;
+        if (UIDeviceOrientationIsLandscape(d)) return YES;
+        if (d == UIDeviceOrientationPortrait || d == UIDeviceOrientationPortraitUpsideDown) return NO;
+        return wm.splitLandscape;
+    }
     UIApplication *app = UIApplication.sharedApplication;
     SEL s = NSSelectorFromString(@"activeInterfaceOrientation");
     if ([app respondsToSelector:s] &&
@@ -644,15 +654,21 @@ static BOOL PLTrimLandscape(void) {
         if (ws.screen == UIScreen.mainScreen && UIInterfaceOrientationIsLandscape(ws.interfaceOrientation)) return YES;
     }
     if (PLFrontAppLandscape()) return YES;
+    // UIDevice.orientation здесь не используется: на столе и при возврате в портрет он даёт ложный альбом.
+    // Только реальная геометрия экрана и активной сцены
     CGSize b = UIScreen.mainScreen.bounds.size;
-    if (b.width > b.height) return YES;
-    // Полноэкранное видео: SpringBoard остаётся в портрете, а устройство повёрнуто
-    return UIDeviceOrientationIsLandscape(UIDevice.currentDevice.orientation);
+    return b.width > b.height;
 }
 
 // Альбомная интерфейсная ориентация для Split View (для портрета вызывается UIInterfaceOrientationPortrait напрямую)
 static UIInterfaceOrientation PLLandscapeOrientation(void) {
     UIApplication *app = UIApplication.sharedApplication;
+    if ([PLWindowManager shared].splitActive) { // сцены Split несут навязанную ориентацию: верим только устройству
+        // Устройство LandscapeLeft («чёлка» слева) = интерфейс LandscapeRight; LandscapeRight («чёлка» справа) = интерфейс LandscapeLeft
+        UIDeviceOrientation dv = UIDevice.currentDevice.orientation;
+        if (dv == UIDeviceOrientationLandscapeLeft) return UIInterfaceOrientationLandscapeRight;
+        if (dv == UIDeviceOrientationLandscapeRight) return UIInterfaceOrientationLandscapeLeft;
+    }
     SEL s = NSSelectorFromString(@"activeInterfaceOrientation");
     if ([app respondsToSelector:s]) {
         UIInterfaceOrientation o = (UIInterfaceOrientation)((NSInteger (*)(id, SEL))objc_msgSend)(app, s);
@@ -976,9 +992,24 @@ static UIInterfaceOrientation PLLandscapeOrientation(void) {
     [self.pinned reloadData]; // новый размер картинок и подписи
     [self.grid reloadData];
 }
+// Полоска Palets не должна пропадать после переворота и при возврате на рабочий стол
+- (void)restoreStrip {
+    if (!self.window) return;
+    self.landscape = NO;
+    self.window.hidden = !self.enabled;
+    if (!self.opened && !self.closing) {
+        self.capsule.alpha = self.capShadow.alpha = self.stripA;
+        self.capsule.transform = self.capShadow.transform = CGAffineTransformIdentity;
+    }
+    [self layoutCapsule];
+    PLDebugLog(@"restoreStrip hidden=%d alpha=%.2f", self.window.hidden, self.capsule.alpha);
+}
 - (void)orientationChanged {
     if (!self.window) return;
-    if (PLTrimLandscape()) { // ландшафт: мгновенно сворачиваемся и прячем окно
+    BOOL trim = PLTrimLandscape();
+    PLDebugLog(@"orientationChanged deviceOri=%ld screenBounds=%@ trim=%d split=%d", (long)UIDevice.currentDevice.orientation,
+               NSStringFromCGSize(UIScreen.mainScreen.bounds.size), trim, [PLWindowManager shared].splitActive);
+    if (trim) { // ландшафт: мгновенно сворачиваемся и прячем окно
         [self collapseNow];
         [[PLWindowManager shared] updateForOrientation:PLLandscapeOrientation()]; // Split разворачивается на лево/право, а не закрывается
         self.landscape = YES;
@@ -1604,6 +1635,9 @@ static UIInterfaceOrientation PLLandscapeOrientation(void) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     [[PLController shared] orientationChanged];
+    // На рабочем столе экран всегда портретный: полоска возвращается принудительно, затем контрольно ещё раз
+    [[PLController shared] restoreStrip];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [[PLController shared] restoreStrip]; });
     [[PLController shared] syncStyle];
     [[PLController shared] syncHomeLayout];
     [[PLWindowManager shared] dismissSplitIfHome]; // только если это действительно рабочий стол
@@ -1663,6 +1697,25 @@ static void PLHomeBarPulled(void) {
 %end
 %end
 
+// iOS 18.2: часть обновлений сцены идёт блоком, а не готовым объектом настроек. Оборачиваем блок и применяем наши параметры после него
+%group PLSceneGuardBlock
+%hook FBScene
+- (void)updateSettingsWithBlock:(id)block {
+    PLWindowManager *wm = [PLWindowManager shared];
+    if (block && wm.hasManagedScenes && [wm isManagedScene:self]) {
+        void (^orig)(id) = block;
+        id wrapped = [^(id settings) {
+            orig(settings);
+            [wm adjustSettings:settings forScene:self];
+        } copy];
+        %orig(wrapped);
+        return;
+    }
+    %orig;
+}
+%end
+%end
+
 %ctor {
     if (access(PL_OFF_FILE, F_OK) == 0) return; // твик отключён защитой
     int fails = 0;
@@ -1681,6 +1734,11 @@ static void PLHomeBarPulled(void) {
     Class fb = objc_getClass("FBScene");
     if (fb && class_getInstanceMethod(fb, NSSelectorFromString(@"updateSettings:withTransitionContext:completion:"))) {
         %init(PLSceneGuard);
+        PLDebugLog(@"hook FBScene updateSettings:withTransitionContext:completion: установлен");
+    }
+    if (fb && class_getInstanceMethod(fb, NSSelectorFromString(@"updateSettingsWithBlock:"))) {
+        %init(PLSceneGuardBlock);
+        PLDebugLog(@"hook FBScene updateSettingsWithBlock: установлен");
     }
     // «Солнце» есть только на iOS 18+: хук ставится, если метод существует
     Class im = objc_getClass("SBHIconManager");
