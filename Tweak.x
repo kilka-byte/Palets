@@ -640,7 +640,7 @@ static BOOL PLTrimLandscape(void) {
         // Лежит на столе (FaceUp/FaceDown) или неизвестно: остаёмся в текущей раскладке
         UIDeviceOrientation d = UIDevice.currentDevice.orientation;
         if (UIDeviceOrientationIsLandscape(d)) return YES;
-        if (d == UIDeviceOrientationPortrait || d == UIDeviceOrientationPortraitUpsideDown) return NO;
+        if (d == UIDeviceOrientationPortrait) return NO; // PortraitUpsideDown (iPhone 11 его не поддерживает) считается неопределённым
         return wm.splitLandscape;
     }
     UIApplication *app = UIApplication.sharedApplication;
