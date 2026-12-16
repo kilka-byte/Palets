@@ -33,6 +33,10 @@ typedef NS_ENUM(NSInteger, PLDropZone) { PLDropZoneNone = 0, PLDropZoneTop = 1, 
 @property (nonatomic, readonly) BOOL splitActive;       // на экране два окна
 @property (nonatomic, readonly) BOOL hasManagedScenes;  // быстрая проверка для хука FBScene
 @property (nonatomic, readonly) BOOL splitLandscape;    // Split сейчас перестроен под альбом
+// Ориентация по акселерометру/гироскопу (работает только пока открыт Split): без скачков UIDeviceOrientation (1/5/2/3)
+@property (nonatomic, readonly) UIInterfaceOrientation sensorOrientation;
+// Вызывается на главной очереди, когда датчик уверенно сменил ориентацию
+@property (nonatomic, copy, nullable) void (^onSensorOrientationChange)(void);
 
 #pragma mark Drag & Drop (координаты: окно твика = экран, портрет)
 
