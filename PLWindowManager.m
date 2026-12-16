@@ -1,4 +1,4 @@
-// PLWindowManager.m
+A// PLWindowManager.m
 // Архитектура: два независимых окна UIKit.
 //  - окно оверлея (над панелью): плавающая иконка, блюр, зоны сброса; живёт только пока палец тянет иконку;
 //  - окно Split View (под панелью): две живые сцены приложений + разделитель; живёт только пока открыт Split.
@@ -129,8 +129,7 @@ static void PLDestroyPresenter(id presenter) {
 }
 
 // Запуск приложения штатным способом SpringBoard, запасной путь через LaunchServices
-// suspended = YES: приложение стартует без системной анимации переключения и без смены переднего плана,
-// первое окно остаётся живым. Сцену потом подключаем сами
+// suspended = YES оставляет приложение замороженным (fg=0 в логе), поэтому для Split всегда используется suspended = NO
 static void PLLaunchEx(NSString *bid, BOOL suspended) {
     UIApplication *app = UIApplication.sharedApplication;
     SEL sel = NSSelectorFromString(@"launchApplicationWithIdentifier:suspended:");
@@ -145,7 +144,6 @@ static void PLLaunchEx(NSString *bid, BOOL suspended) {
     PLDebugLog(@"launch %@ via LSApplicationWorkspace", bid);
 }
 static void PLLaunch(NSString *bid) { PLLaunchEx(bid, NO); }
-static void PLLaunchSuspended(NSString *bid) { PLLaunchEx(bid, YES); }
 
 // Целое свойство приватного объекта (statusBarStyle и т.п.)
 static NSInteger PLInt(id target, NSString *name, NSInteger def) {
@@ -187,15 +185,6 @@ static void PLInvokeSafe(id obj, NSString *name, BOOL arg) {
     } else PLDebugLog(@"focus: %@ пропущен (аргументы %s)", name, enc);
 }
 
-// Логический прямоугольник (оси альбома) -> физический (портретные оси экрана). Нужен, потому что сцена приложения
-// сама несёт поворот под ориентацию: контейнеры расставляются в физических осях и НЕ поворачиваются повторно
-static CGRect PLPhysRect(CGRect r, CGSize logical, UIInterfaceOrientation ori) {
-    if (ori == UIInterfaceOrientationLandscapeRight) // «чёлка» слева: логический x идёт по физическому y сверху вниз
-        return CGRectMake(logical.height - r.origin.y - r.size.height, r.origin.x, r.size.height, r.size.width);
-    if (ori == UIInterfaceOrientationLandscapeLeft)  // «чёлка» справа
-        return CGRectMake(r.origin.y, logical.width - r.origin.x - r.size.width, r.size.height, r.size.width);
-    return r;
-}
 
 // Возвращает передней сцене foreground после отмены перетаскивания: композитинг не должен остаться чёрным
 static void PLNudgeScene(id scene) {
@@ -266,7 +255,9 @@ static UIImageView *PLIconView(NSString *bid) {
 @end
 
 // Закрытые методы менеджера, которые нужны контроллеру и жестам
+@class PLSceneSlot;
 @interface PLWindowManager () <UIGestureRecognizerDelegate>
+- (void)focusSlot:(PLSceneSlot *)slot;
 - (void)rootViewController:(UIViewController *)vc willTransitionToSize:(CGSize)size coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator;
 @end
 
@@ -455,10 +446,22 @@ static UIView *PLMakeZone(NSString *symbol) {
 @property (nonatomic, assign) CGSize sceneSize;
 @property (nonatomic, assign) UIEdgeInsets sceneInsets;
 @property (nonatomic, strong, nullable) UIVisualEffectView *blur; // живёт только на время жеста разделителя
-@property (nonatomic, assign) BOOL triedFallback; // suspended-запуск не дал сцену, повторили обычным запуском
 @property (nonatomic, assign) CGSize lastPoke; // размер, который FrontBoard уже получил (для принудительной перерисовки)
 @end
 @implementation PLSceneSlot
+@end
+
+// Контейнер окна: фокус ввода переходит к окну при ЛЮБОМ касании внутри него, ещё до того, как касание
+// уйдёт в приложение. Касание не перехватывается: hitTest возвращает то же, что вернул бы super
+@interface PLSlotContainerView : UIView
+@property (nonatomic, weak) PLSceneSlot *slot;
+@end
+@implementation PLSlotContainerView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (hit && event && event.type == UIEventTypeTouches && self.slot) [[PLWindowManager shared] focusSlot:self.slot];
+    return hit;
+}
 @end
 
 #pragma mark - PLWindowManager
@@ -478,14 +481,13 @@ static UIView *PLMakeZone(NSString *symbol) {
     UIEdgeInsets _safe, _ins;        // _safe: портретный safeArea окна; _ins: актуальный для текущей раскладки
     UIInterfaceOrientation _ori;     // интерфейсная ориентация устройства
     CGSize _logical;                 // размер раскладки (в альбоме ширина > высоты)
-    BOOL _landscape, _mapRotate;     // _mapRotate: раскладка в альбоме, а окно портретное: контейнеры в физических осях
+    BOOL _landscape;                 // окно Split сейчас альбомное (по реальным bounds)
     PLSceneSlot *_focusedSlot;       // окно, в которое тапнули последним (владелец клавиатуры)
     CGFloat _kbHeight;
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
     CGFloat _ratio, _panStart, _lastSnap;
     BOOL _swapping, _closing, _lockHidden;
     UIView *_shield;            // матовая карточка поверх первого окна на время запуска второго
-    NSUInteger _wakeSeq;        // уникальные идентификаторы пересозданных презентеров
     BOOL _microShift;           // на время одной отправки настроек frame сужается на 0.5 pt
     PLSceneSlot *_shieldSlot;
     NSUInteger _epoch; // инвалидирует отложенные ожидания сцены при закрытии Split
@@ -621,7 +623,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     // Передняя сцена регистрируется ДО запуска: хук FBScene не даст SpringBoard перевести её в фон
     [self commitLayout];
     [self beginShieldOverSlot:fs]; // карточка до запуска: на старте второго приложения SpringBoard может красить первое чёрным
-    PLLaunchSuspended(bid); // без системного перехода вбок: передним остаётся первое приложение
+    PLLaunch(bid); // обычный запуск: процесс и рендер второго приложения стартуют гарантированно, а хук держит первое окно в foreground
     [self awaitSceneForSlot:ns epoch:_epoch tries:kPLSceneTries];
     _splitWin.alpha = 0;
     [UIView animateWithDuration:0.28 animations:^{ self->_splitWin.alpha = 1; }];
@@ -638,14 +640,15 @@ static UIView *PLMakeZone(NSString *symbol) {
     [_content insertSubview:ns.container belowSubview:_divider];
     [self applyLayout];
     [self beginShieldOverSlot:other];
-    PLLaunchSuspended(bid);
+    PLLaunch(bid);
     [self awaitSceneForSlot:ns epoch:_epoch tries:kPLSceneTries];
 }
 
 - (PLSceneSlot *)slotForBundleID:(NSString *)bid {
     PLSceneSlot *s = [PLSceneSlot new];
     s.bid = bid;
-    UIView *c = [UIView new];
+    PLSlotContainerView *c = [PLSlotContainerView new];
+    c.slot = s;
     c.backgroundColor = [UIColor colorWithWhite:0.11 alpha:1];
     c.clipsToBounds = YES; c.layer.cornerRadius = kPLWinCorner; c.layer.cornerCurve = kCACornerCurveContinuous;
     // Лёгкий тап не мешает приложению: нужен только чтобы узнать, какое окно в фокусе ввода
@@ -683,12 +686,19 @@ static UIView *PLMakeZone(NSString *symbol) {
         id mgr = [fm respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(fm, @selector(sharedInstance)) : nil;
         PLLogSelectors(mgr, @"FBSceneManager");
     }
+    // hitTest вызывается на каждое касание: повторный фокус того же окна чаще раза в 0.4 с не обрабатываем
+    static CFTimeInterval lastTime; CFTimeInterval now = CACurrentMediaTime();
+    if (_focusedSlot == s && now - lastTime < 0.4) return;
+    lastTime = now;
     BOOL changed = _focusedSlot != s;
     _focusedSlot = s;
     PLDebugLog(@"tap focus %@ scene=%@ changed=%d", s.bid, [s.scene identifier], changed);
-    for (NSString *n in @[@"activate", @"setActive:", @"requestFocus", @"requestKeyboardFocus"]) PLInvokeSafe(s.scene, n, YES);
+    for (NSString *n in @[@"activate", @"setActive:", @"requestFocus", @"requestKeyboardFocus", @"setFocused:", @"makeKeyboardFocus"]) {
+        PLInvokeSafe(s.scene, n, YES);
+        PLInvokeSafe(s.presenter, n, YES);
+    }
     PLCall(s.presenter, @"activate");
-    if (changed) [self commitLayout]; // оба окна: foreground = YES, occluded = NO; владелец клавиатуры получает свой inset
+    if (changed) { [self commitLayout]; [self pokeScene:s]; } // оба окна: foreground = YES, occluded = NO; владелец клавиатуры получает свой inset
 }
 
 // Клавиатура (системная или сторонняя) рисуется выше окна Split, а её высота уходит в нижний inset окна в фокусе
@@ -703,12 +713,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 }
 
 // Пока сцена нового приложения не создана, слот показывает его иконку
-- (UIImageView *)iconViewForBundleID:(NSString *)bid {
-    UIImageView *iv = PLIconView(bid);
-    // Контейнеры в физических осях: иконка поворачивается, чтобы выглядеть прямо для пользователя в альбоме
-    if (_mapRotate) iv.transform = CGAffineTransformMakeRotation(_ori == UIInterfaceOrientationLandscapeRight ? M_PI_2 : -M_PI_2);
-    return iv;
-}
+- (UIImageView *)iconViewForBundleID:(NSString *)bid { return PLIconView(bid); }
 - (void)showPlaceholderInSlot:(PLSceneSlot *)s {
     UIImageView *iv = [self iconViewForBundleID:s.bid];
     s.placeholder = iv;
@@ -736,13 +741,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     }
     PLDestroyPresenter(pres);
     if (n <= 0) {
-        if (!s.triedFallback) { // suspended-запуск сцену не создал: один раз запускаем обычным способом
-            s.triedFallback = YES;
-            PLDebugLog(@"scene timeout %@: повтор обычным запуском", s.bid);
-            PLLaunch(s.bid);
-            [self awaitSceneForSlot:s epoch:ep tries:kPLSceneTries];
-            return;
-        }
         PLDebugLog(@"scene timeout %@: закрываем Split", s.bid);
         [self dismissSplitAnimated:YES];
         return; // сцена не появилась: выходим, приложение осталось на весь экран
@@ -805,35 +803,25 @@ static UIView *PLMakeZone(NSString *symbol) {
     if (!_splitWin || !_content) return;
     CGSize wb = _splitWin.bounds.size;
     UIView *root = _splitWin.rootViewController.view;
-    BOOL native = wb.width > wb.height;                              // окно развернул сам UIKit
-    BOOL manual = !native && UIInterfaceOrientationIsLandscape(_ori); // окно портретное, а устройство в альбоме
-    // Единая система координат: _content всегда в портретных осях экрана и НЕ поворачивается трансформацией.
-    // Сцена приложения (interfaceOrientation = альбом) уже сама несёт поворот, иначе приложение крутится дважды
+    // Окно разворачивает сам UIKit (на iOS 18.2 подтверждено логом: winBounds = 896×414). Единственный источник истины
+    // это реальные bounds окна; никаких собственных поворотов, трансформаций и пересчёта осей
     _content.transform = CGAffineTransformIdentity;
     _content.frame = root.bounds;
-    _mapRotate = manual;
-    if (native) {
+    _landscape = wb.width > wb.height;
+    _logical = wb;
+    if (_landscape) {
         UIInterfaceOrientation o = _splitWin.windowScene.interfaceOrientation;
         if (UIInterfaceOrientationIsLandscape(o)) _ori = o;
-        _landscape = YES; _logical = wb; _ins = _splitWin.safeAreaInsets;
-    } else if (manual) {
-        // UIInterfaceOrientationLandscapeRight = устройство LandscapeLeft: «чёлка» слева, safe.left = _safe.top
-        // UIInterfaceOrientationLandscapeLeft  = устройство LandscapeRight: «чёлка» справа, safe.right = _safe.top
-        BOOL notch = _safe.bottom > 0;
-        CGFloat side = notch ? _safe.top : 0;
-        BOOL notchLeft = _ori == UIInterfaceOrientationLandscapeRight;
-        _landscape = YES; _logical = CGSizeMake(wb.height, wb.width);
-        _ins = UIEdgeInsetsMake(0, notchLeft ? side : 0, notch ? 21 : 0, notchLeft ? 0 : side);
+        else if (!UIInterfaceOrientationIsLandscape(_ori)) _ori = UIInterfaceOrientationLandscapeRight;
+        _ins = _splitWin.safeAreaInsets;
     } else {
-        _landscape = NO; _logical = wb; _ins = _safe;
+        _ori = UIInterfaceOrientationPortrait;
+        _ins = _safe;
     }
-    PLDebugLog(@"metrics ori=%ld deviceOri=%ld winBounds=%@ native=%d manual=%d logical=%@ ins=%@", (long)_ori,
-               (long)UIDevice.currentDevice.orientation, NSStringFromCGSize(wb), native, manual,
-               NSStringFromCGSize(_logical), NSStringFromUIEdgeInsets(_ins));
+    PLDebugLog(@"metrics ori=%ld winBounds=%@ landscape=%d ins=%@", (long)_ori, NSStringFromCGSize(wb), _landscape, NSStringFromUIEdgeInsets(_ins));
 }
 
-- (CGRect)phys:(CGRect)r { return _mapRotate ? PLPhysRect(r, _logical, _ori) : r; }
-- (CGSize)logicalSizeOf:(UIView *)c { CGSize p = c.bounds.size; return _mapRotate ? CGSizeMake(p.height, p.width) : p; }
+- (CGSize)logicalSizeOf:(UIView *)c { return c.bounds.size; }
 
 - (UIInterfaceOrientation)sceneOrientation {
     if (!_landscape) return UIInterfaceOrientationPortrait;
@@ -842,16 +830,14 @@ static UIView *PLMakeZone(NSString *symbol) {
 
 // Вызывается из Tweak.x при любой смене ориентации. Окно портретное: разворачиваем раскладку с анимацией сами
 - (void)updateForOrientation:(UIInterfaceOrientation)ori {
-    if (ori == _ori) return;
-    PLDebugLog(@"updateForOrientation %ld -> %ld split=%d", (long)_ori, (long)ori, _slots.count == 2);
-    _ori = ori;
+    // Разворот ведёт UIKit: willTransitionToSize перестраивает раскладку по реальным bounds окна.
+    // Перевёрнутый портрет не поддерживается (iPhone 11) и игнорируется
+    if (ori == UIInterfaceOrientationPortraitUpsideDown) return;
+    PLDebugLog(@"updateForOrientation hint=%ld split=%d", (long)ori, _slots.count == 2);
     if (!_splitWin || _slots.count != 2) return;
-    if (_splitWin.bounds.size.width > _splitWin.bounds.size.height) return; // окно развернулось штатно: ведёт координатор UIKit
-    __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.38 delay:0 options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        typeof(self) s = weakSelf; if (!s) return;
-        [s refreshMetrics]; [s applyLayout]; [s commitLayout];
-    } completion:nil];
+    // Подстраховка: если окно уже сменило bounds, а координатор не успел отработать
+    CGSize wb = _splitWin.bounds.size;
+    if ((wb.width > wb.height) != _landscape) { [self refreshMetrics]; [self applyLayout]; [self commitLayout]; }
 }
 
 // Штатный разворот окна: перестройка внутри анимации координатора, 60 FPS
@@ -860,6 +846,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     __weak typeof(self) weakSelf = self;
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         typeof(self) s = weakSelf; if (!s) return;
+        if (s->_splitWin.windowScene.interfaceOrientation == UIInterfaceOrientationPortraitUpsideDown) return; // не поддерживается
         [s refreshMetrics]; [s applyLayout]; [s commitLayout];
     } completion:nil];
 }
@@ -875,12 +862,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     CACornerMask top = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner, bottom = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     CACornerMask left = kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner, right = kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner;
     if (!_landscape) { _slots[0].container.layer.maskedCorners = bottom; _slots[1].container.layer.maskedCorners = top; }
-    else if (!_mapRotate) { _slots[0].container.layer.maskedCorners = right; _slots[1].container.layer.maskedCorners = left; }
-    else if (_ori == UIInterfaceOrientationLandscapeRight) { // логический x идёт вниз по физическому y
-        _slots[0].container.layer.maskedCorners = bottom; _slots[1].container.layer.maskedCorners = top;
-    } else {
-        _slots[0].container.layer.maskedCorners = top; _slots[1].container.layer.maskedCorners = bottom;
-    }
+    else { _slots[0].container.layer.maskedCorners = right; _slots[1].container.layer.maskedCorners = left; }
 }
 
 // Длина полезной оси (без safeArea и зазора)
@@ -896,13 +878,11 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *t = _slots[0], *bm = _slots[1];
     [self applyCorners];
     t.container.transform = bm.container.transform = CGAffineTransformIdentity;
-    t.container.frame = [self phys:f.top]; bm.container.frame = [self phys:f.bottom];
-    // При ручной раскладке разделитель в физических осях всегда горизонтальный 36×5; вертикальный только при нативном развороте окна
-    BOOL vertical = _landscape && !_mapRotate;
-    CGFloat dw = vertical ? kPLDivH : kPLDivW, dh = vertical ? kPLDivW : kPLDivH;
-    CGRect g = [self phys:f.gap];
-    _divider.bounds = CGRectMake(0, 0, vertical ? kPLDivHitH : kPLDivHitW, vertical ? kPLDivHitW : kPLDivHitH);
-    _divider.center = CGPointMake(CGRectGetMidX(g), CGRectGetMidY(g));
+    t.container.frame = f.top; bm.container.frame = f.bottom;
+    // Разделитель: горизонтальный 36×5 в портрете, вертикальный 5×36 в альбоме
+    CGFloat dw = _landscape ? kPLDivH : kPLDivW, dh = _landscape ? kPLDivW : kPLDivH;
+    _divider.bounds = CGRectMake(0, 0, _landscape ? kPLDivHitH : kPLDivHitW, _landscape ? kPLDivHitW : kPLDivHitH);
+    _divider.center = CGPointMake(CGRectGetMidX(f.gap), CGRectGetMidY(f.gap));
     _cap.frame = CGRectMake((_divider.bounds.size.width - dw) / 2, (_divider.bounds.size.height - dh) / 2, dw, dh);
     [self anchorSlot:t atStart:YES]; [self anchorSlot:bm atStart:NO];
 }
@@ -921,8 +901,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         CGSize sz = CGSizeEqualToSize(s.sceneSize, CGSizeZero) ? cs : s.sceneSize;
         CGPoint o = CGPointZero;
         if (!start) o = _landscape ? CGPointMake(cs.width - sz.width, 0) : CGPointMake(0, cs.height - sz.height);
-        CGRect r = CGRectMake(o.x, o.y, sz.width, sz.height);
-        v.frame = _mapRotate ? PLPhysRect(r, cs, _ori) : r;
+        v.frame = CGRectMake(o.x, o.y, sz.width, sz.height);
         v.userInteractionEnabled = YES;
     }
     s.placeholder.center = CGPointMake(CGRectGetMidX(s.container.bounds), CGRectGetMidY(s.container.bounds));
@@ -1037,8 +1016,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         [self beginBlurs]; // оба окна продолжают живой рендер; блюр создаётся только на время жеста
     } else if (g.state == UIGestureRecognizerStateChanged) {
         CGPoint t = [g translationInView:_content]; // в координатах _content: верно и при ручном развороте
-        // Смещение вдоль оси раскладки: при ручном развороте логический x идёт по физическому y (вниз при «чёлке» слева)
-        CGFloat d = !_landscape ? t.y : _mapRotate ? (_ori == UIInterfaceOrientationLandscapeRight ? t.y : -t.y) : t.x;
+        CGFloat d = _landscape ? t.x : t.y; // смещение вдоль оси раскладки
         CGFloat r = MIN(1 - kPLMinRatio, MAX(kPLMinRatio, _panStart + d / usable));
         // Магнитная фиксация 50/50, 65/35, 35/65 с откликом Taptic Engine при «залипании»
         CGFloat hit = -1;
@@ -1097,7 +1075,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *a = _slots[0], *b = _slots[1];
     CGFloat newRatio = 1 - _ratio;
     PLSplitFrames nf = PLSplitLayout(_logical, _ins, newRatio, _landscape);
-    CGRect pTop = [self phys:nf.top], pBottom = [self phys:nf.bottom], pGap = [self phys:nf.gap];
+    CGRect pTop = nf.top, pBottom = nf.bottom, pGap = nf.gap;
 
     // Сначала новая раскладка уходит в сцены: приложения перестраиваются под конечные размеры ДО анимации,
     // поэтому в конце жеста ничего не пересчитывается и скачка нет
@@ -1166,20 +1144,9 @@ static UIView *PLMakeZone(NSString *symbol) {
 - (void)wakeSlot:(PLSceneSlot *)s {
     if (!s.scene) return;
     PLDebugLog(@"wakeSlot %@ scene=%@", s.bid, [s.scene identifier]);
-    // SpringBoard отвязал старый презентер от композитинга: создаём новый с уникальным id и только потом убираем старый
-    id fresh = PLCreatePresenter(s.scene, [NSString stringWithFormat:@"com.ilka.palets.slot.%lu", (unsigned long)(++_wakeSeq)]);
-    UIView *fv = PLPresenterView(fresh);
-    if (fv) {
-        UIView *old = s.presView;
-        [s.container insertSubview:fv atIndex:0]; // под карточкой-щитом
-        PLDestroyPresenter(s.presenter);
-        [old removeFromSuperview];
-        s.presenter = fresh; s.presView = fv;
-        NSUInteger idx = [_slots indexOfObject:s];
-        if (idx != NSNotFound) [self anchorSlot:s atStart:idx == 0];
-    } else {
-        PLDestroyPresenter(fresh); // не вышло: остаётся прежний презентер
-    }
+    // Презентер НЕ пересоздаётся: уничтожение отвязывает живой IOSurface, и до первого нового кадра окно было бы чёрным.
+    // Остаётся один стабильный презентер на слот; обновляются только активация и настройки сцены
+    PLCall(s.presenter, @"activate");
     [self pokeScene:s];
 }
 
@@ -1229,15 +1196,13 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *dead = _slots[idx], *alive = _slots[1 - idx];
     PLHaptic(UIImpactFeedbackStyleMedium);
     PLDebugLog(@"close slot %lu alive=%@ dead=%@", (unsigned long)idx, alive.bid, dead.bid);
-    CGSize full = _content.bounds.size; // 100% дисплея в физических осях
+    CGSize full = _content.bounds.size; // 100% окна
     alive.sceneSize = _logical; alive.sceneInsets = _ins; // приложение перестраивается под весь экран параллельно анимации
     [self pokeScene:alive];
     alive.presView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    // Смещение уходящего окна по оси раскладки (в альбоме с учётом физического направления)
+    // Смещение уходящего окна по оси раскладки
     CGFloat dir = idx == 1 ? 60 : -60;
-    CGAffineTransform away = !_landscape ? CGAffineTransformMakeTranslation(0, dir)
-                           : _mapRotate ? CGAffineTransformMakeTranslation(0, _ori == UIInterfaceOrientationLandscapeRight ? dir : -dir)
-                                        : CGAffineTransformMakeTranslation(dir, 0);
+    CGAffineTransform away = _landscape ? CGAffineTransformMakeTranslation(dir, 0) : CGAffineTransformMakeTranslation(0, dir);
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.95 initialSpringVelocity:0 options:0 animations:^{
         alive.container.frame = CGRectMake(0, 0, full.width, full.height);
