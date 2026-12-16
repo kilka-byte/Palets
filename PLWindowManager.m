@@ -40,7 +40,7 @@ void PLDebugLog(NSString *format, ...) {
 
 #pragma mark - Константы
 
-#define PL_SPLIT_LEVEL   (UIWindowLevelNormal + 0.5)  // выше окон приложений, но ниже окна клавиатуры (по логу клавиатура рисовалась под +2), статус-бара и панели (+100)
+#define PL_SPLIT_LEVEL   (UIWindowLevelNormal - 1)    // ниже окна клавиатуры (в SpringBoard iOS 18 оно на уровне Normal), но выше рабочего стола; статус-бар и панель (+100) остаются поверх
 #define PL_OVERLAY_LEVEL (UIWindowLevelNormal + 101)  // выше панели: иконка видна над всем
 
 static const CGFloat kPLGap          = 8;     // тёмный зазор между окнами
@@ -528,13 +528,10 @@ static UIView *PLMakeZone(NSString *symbol) {
     // Датчик ориентации: живёт только пока открыт Split и не заблокирован экран
     CMMotionManager *_motion;
     double _lpX, _lpY, _lpZ;         // сглаженный вектор гравитации
-    NSInteger _gyroSamples;
-    BOOL _gyroVerified;
     UIInterfaceOrientation _sensorOri;
     CGFloat _ratio, _panStart, _lastSnap;
     BOOL _swapping, _closing, _lockHidden;
     UIView *_shield;            // матовая карточка поверх первого окна на время запуска второго
-    BOOL _microShift;           // на время одной отправки настроек frame сужается на 0.5 pt
     PLSceneSlot *_shieldSlot;
     NSUInteger _epoch; // инвалидирует отложенные ожидания сцены при закрытии Split
 }
@@ -786,8 +783,6 @@ static UIView *PLMakeZone(NSString *symbol) {
         pv.alpha = 0; [s.container insertSubview:pv atIndex:0];
         [self commitLayout]; // регистрирует сцену и задаёт размер её половины; foreground = YES, occluded = NO
         [self wakeFirstAfterEmbed];
-        // SpringBoard после системного перехода может деактивировать презентер нового окна: переактивируем и его
-        [self scheduleWake:s after:0.35]; [self scheduleWake:s after:0.9];
         [UIView animateWithDuration:0.25 animations:^{ pv.alpha = 1; s.placeholder.alpha = 0; }
                          completion:^(BOOL f) { [s.placeholder removeFromSuperview]; s.placeholder = nil; }];
         return;
@@ -828,6 +823,7 @@ static UIView *PLMakeZone(NSString *symbol) {
                                                  name:UIKeyboardWillChangeFrameNotification object:nil];
     UIView *root = _splitWin.rootViewController.view;
     _content = [[UIView alloc] initWithFrame:root.bounds];
+    _content.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [root addSubview:_content];
 
     // Зона касания шире капсулы; внутри стеклянная капсула 36×5 (в альбоме 5×36), размеры задаёт applyLayout
@@ -836,6 +832,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     UIVisualEffect *fx = self.effectProvider ? self.effectProvider() : [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
     _cap = [[UIVisualEffectView alloc] initWithEffect:fx];
     _cap.userInteractionEnabled = NO;
+    _cap.autoresizingMask = UIViewAutoresizingNone; // размеры капсулы задаёт только applyLayout, иначе при повороте она растягивается
+    _divider.autoresizingMask = UIViewAutoresizingNone;
     _cap.contentView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.28];
     if (self.shapeStyler) self.shapeStyler(_cap, kPLDivH / 2);
     else { _cap.clipsToBounds = YES; _cap.layer.cornerRadius = kPLDivH / 2; _cap.layer.cornerCurve = kCACornerCurveContinuous; }
@@ -855,49 +853,27 @@ static UIView *PLMakeZone(NSString *symbol) {
 // (rotationRate всегда ровно 0, как на тестовом iPhone 11), переходим на акселерометр с программным фильтром низких частот
 - (void)startMotion {
     if (_motion) return;
-    CMMotionManager *mm = [CMMotionManager new];
-    _motion = mm;
-    _gyroSamples = 0; _gyroVerified = NO;
+    _motion = [CMMotionManager new];
     _lpX = 0; _lpY = -1; _lpZ = 0;
     _sensorOri = UIInterfaceOrientationIsLandscape(_ori) ? _ori : UIInterfaceOrientationPortrait;
-    __weak typeof(self) weakSelf = self;
-    if (mm.deviceMotionAvailable && mm.gyroAvailable) {
-        mm.deviceMotionUpdateInterval = 0.15;
-        [mm startDeviceMotionUpdatesToQueue:NSOperationQueue.mainQueue withHandler:^(CMDeviceMotion *m, NSError *err) {
-            typeof(self) s = weakSelf; if (!s || !m) return;
-            if (!s->_gyroVerified) {
-                CMRotationRate r = m.rotationRate;
-                if (fabs(r.x) + fabs(r.y) + fabs(r.z) > 1e-6) s->_gyroVerified = YES;
-                else if (++s->_gyroSamples >= 8) { // ~1.2 с сплошных нулей: гироскоп мёртв
-                    PLDebugLog(@"motion: гироскоп не отвечает, переходим на акселерометр");
-                    [s startAccelerometerFallback];
-                    return;
-                }
-                if (!s->_gyroVerified) return;
-            }
-            [s feedGravityX:m.gravity.x y:m.gravity.y z:m.gravity.z];
-        }];
-        PLDebugLog(@"motion: deviceMotion (гироскоп + акселерометр)");
-    } else {
-        [self startAccelerometerFallback];
-    }
+    // CMDeviceMotion не используется: на iPhone 11 с неисправным гироскопом он отдаёт застывший шум и не фиксирует поворот.
+    // Только чистый акселерометр с программным фильтром низких частот по осям x и y
+    [self startAccelerometerFallback];
 }
 
 - (void)startAccelerometerFallback {
     CMMotionManager *mm = _motion;
     if (!mm) return;
-    [mm stopDeviceMotionUpdates];
     if (!mm.accelerometerAvailable) { PLDebugLog(@"motion: акселерометр недоступен"); return; }
-    mm.accelerometerUpdateInterval = 0.15;
+    mm.accelerometerUpdateInterval = 0.1;
     __weak typeof(self) weakSelf = self;
     [mm startAccelerometerUpdatesToQueue:NSOperationQueue.mainQueue withHandler:^(CMAccelerometerData *d, NSError *err) {
         if (d) [weakSelf feedGravityX:d.acceleration.x y:d.acceleration.y z:d.acceleration.z];
     }];
-    PLDebugLog(@"motion: акселерометр с фильтром");
+    PLDebugLog(@"motion: только акселерометр с фильтром");
 }
 
 - (void)stopMotion {
-    [_motion stopDeviceMotionUpdates];
     [_motion stopAccelerometerUpdates];
     _motion = nil;
 }
@@ -916,7 +892,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     _sensorOri = n;
     PLDebugLog(@"motion: ориентация %ld (g=%.2f %.2f %.2f)", (long)n, _lpX, _lpY, _lpZ);
     if (self.onSensorOrientationChange) self.onSensorOrientationChange();
-    // Синхронизация с реальными bounds окна: если UIKit уже развернул окно, раскладка подтягивается сразу
+    // Привязка к реальным bounds окна (в SpringBoard UIScreen.bounds всегда портретный, поэтому берём окно Split):
+    // если UIKit уже развернул окно, раскладка подтягивается сразу
     CGSize wb = _splitWin.bounds.size;
     if (_splitWin && _slots.count == 2 && (wb.width > wb.height) != _landscape) { [self refreshMetrics]; [self applyLayout]; [self commitLayout]; }
 }
@@ -974,7 +951,10 @@ static UIView *PLMakeZone(NSString *symbol) {
         typeof(self) s = weakSelf; if (!s) return;
         if (s->_splitWin.windowScene.interfaceOrientation == UIInterfaceOrientationPortraitUpsideDown) return; // не поддерживается
         [s refreshMetrics]; [s applyLayout]; [s commitLayout];
-    } completion:nil];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        typeof(self) s = weakSelf; if (!s) return;
+        [s refreshMetrics]; [s applyLayout]; // финальная фиксация после поворота: капсула и окна строго по новым bounds
+    }];
 }
 
 // Скругление только у разделителя; внешние края плоские. Параметры подтверждаются при каждой раскладке
@@ -1009,6 +989,9 @@ static UIView *PLMakeZone(NSString *symbol) {
     CGFloat dw = _landscape ? kPLDivH : kPLDivW, dh = _landscape ? kPLDivW : kPLDivH;
     _divider.bounds = CGRectMake(0, 0, _landscape ? kPLDivHitH : kPLDivHitW, _landscape ? kPLDivHitW : kPLDivHitH);
     _divider.center = CGPointMake(CGRectGetMidX(f.gap), CGRectGetMidY(f.gap));
+    // Жёстко: 36×5 в портрете, 5×36 в альбоме; без трансформаций и авторазмера
+    _cap.autoresizingMask = UIViewAutoresizingNone;
+    _cap.transform = CGAffineTransformIdentity;
     _cap.frame = CGRectMake((_divider.bounds.size.width - dw) / 2, (_divider.bounds.size.height - dh) / 2, dw, dh);
     [self anchorSlot:t atStart:YES]; [self anchorSlot:bm atStart:NO];
 }
@@ -1027,6 +1010,8 @@ static UIView *PLMakeZone(NSString *symbol) {
         CGSize sz = CGSizeEqualToSize(s.sceneSize, CGSizeZero) ? cs : s.sceneSize;
         CGPoint o = CGPointZero;
         if (!start) o = _landscape ? CGPointMake(cs.width - sz.width, 0) : CGPointMake(0, cs.height - sz.height);
+        v.autoresizingMask = UIViewAutoresizingNone; // картинка не пересчитывается контейнером: при движении разделителя её только обрезает край
+        v.contentMode = UIViewContentModeTopLeft;
         v.frame = CGRectMake(o.x, o.y, sz.width, sz.height);
         v.userInteractionEnabled = YES;
     }
@@ -1081,16 +1066,10 @@ static UIView *PLMakeZone(NSString *symbol) {
 
 - (void)pokeScene:(PLSceneSlot *)s {
     if (!s.scene) return;
-    void (^send)(void) = ^{
-        id m = [[s.scene settings] mutableCopy];
-        if (!m) return;
-        [self adjustSettings:m forScene:s.scene]; // хук FBScene применяет то же самое, поэтому микро-сдвиг задаётся флагом
-        [s.scene updateSettings:m withTransitionContext:nil completion:nil];
-    };
-    // FrontBoard отбрасывает updateSettings: без изменения frame, и процесс не перерисовывается.
-    // Если размер не менялся, сначала отправляем frame на 0.5 pt уже, затем точный
-    if (CGSizeEqualToSize(s.lastPoke, s.sceneSize)) { _microShift = YES; send(); _microShift = NO; }
-    send();
+    id m = [[s.scene settings] mutableCopy];
+    if (!m) return;
+    [self adjustSettings:m forScene:s.scene]; // хук FBScene применяет то же самое
+    [s.scene updateSettings:m withTransitionContext:nil completion:nil];
     s.lastPoke = s.sceneSize;
 }
 
@@ -1108,7 +1087,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         BOOL fg = ((BOOL (*)(id, SEL))objc_msgSend)(m, gf), oc = ((BOOL (*)(id, SEL))objc_msgSend)(m, go);
         if ((!fg || oc) && !_lockHidden) PLDebugLog(@"intercept %@ fg=%d occ=%d -> force fg=1 occ=0", s.bid, fg, oc);
     }
-    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width - (_microShift ? 0.5 : 0), s.sceneSize.height), s.sceneInsets, !_lockHidden, [self sceneOrientation]); // при блокировке foreground не форсируем
+    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width, s.sceneSize.height), s.sceneInsets, !_lockHidden, [self sceneOrientation]); // при блокировке foreground не форсируем
     return YES;
 }
 
@@ -1249,16 +1228,10 @@ static UIView *PLMakeZone(NSString *symbol) {
     _unlockGraceUntil = CACurrentMediaTime() + 1.2; // защитное окно для dismissSplitIfHome
     _splitWin.hidden = NO;
     [self startMotion];
-    // Разблокировка: окна на 0.3 с закрыты матовыми карточками, презентеры пересоздаются сразу и контрольно через 0.25 с
+    // Разблокировка: окна на 0.3 с закрыты матовыми карточками, презентеры один раз пересоздаются
     NSArray<PLSceneSlot *> *slots = [_slots copy];
     NSMutableArray<UIView *> *cards = [NSMutableArray array];
     for (PLSceneSlot *s in slots) { [cards addObject:[self addShieldCardToSlot:s]]; [self recreatePresenterForSlot:s]; }
-    NSUInteger ep = _epoch;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        typeof(self) me = weakSelf; if (!me || me->_epoch != ep) return;
-        for (PLSceneSlot *s in slots) [me wakeSlot:s];
-    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         for (UIView *c in cards) [UIView animateWithDuration:0.2 animations:^{ c.alpha = 0; } completion:^(BOOL f) { [c removeFromSuperview]; }];
     });
@@ -1323,17 +1296,14 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *first = _shieldSlot; UIView *shield = _shield;
     if (!first || !shield) return;
     _shield = nil; _shieldSlot = nil;
+    // Никаких повторных wakeSlot: серия пробуждений заставляла окна дёргаться и мерцать. Карточка просто растворяется
     NSUInteger ep = _epoch;
     __weak typeof(self) weakSelf = self;
-    void (^wake)(void) = ^{ typeof(self) s = weakSelf; if (s && s->_epoch == ep) [s wakeSlot:first]; };
-    wake(); // сразу после встраивания второй сцены
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), wake);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        wake();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) s = weakSelf;
+        if (!s || s->_epoch != ep) { [shield removeFromSuperview]; return; }
         [UIView animateWithDuration:0.25 animations:^{ shield.alpha = 0; } completion:^(BOOL f) { [shield removeFromSuperview]; }];
     });
-    // Контрольное пробуждение после системной анимации запуска приложения в SpringBoard
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), wake);
 }
 
 #pragma mark Закрытие окон
