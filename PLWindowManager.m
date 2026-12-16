@@ -65,6 +65,13 @@ static id PLGet(id target, NSString *name) {
     return [target respondsToSelector:sel] ? ((id (*)(id, SEL))objc_msgSend)(target, sel) : nil;
 }
 
+// Идентификатор сцены без прямого вызова -identifier на id: у CoreMotion (CMRecordedAccelerometerData) есть свойство
+// identifier другого типа, и компилятор не может выбрать сигнатуру. Через KVC-подобный геттер двусмысленности нет
+static NSString *PLSceneID(id scene) {
+    id v = PLGet(scene, @"identifier");
+    return [v isKindOfClass:NSString.class] ? v : nil;
+}
+
 // Void-метод без аргументов, если он есть
 static void PLCall(id target, NSString *name) {
     SEL sel = NSSelectorFromString(name);
@@ -579,7 +586,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     } else if (_dragFront.length && ![_dragFront isEqualToString:bid]) {
         // Живая копия переднего приложения: потом она становится одним из окон Split без повторного создания
         id scene = PLSceneForBundleID(_dragFront);
-        PLDebugLog(@"drag front scene=%@", [scene identifier]);
+        PLDebugLog(@"drag front scene=%@", PLSceneID(scene));
         presenter = scene ? PLCreatePresenter(scene, [@"com.ilka.palets.drag." stringByAppendingString:_dragFront]) : nil;
         _canSplit = presenter != nil;
     }
@@ -733,7 +740,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     lastTime = now;
     BOOL changed = _focusedSlot != s;
     _focusedSlot = s;
-    PLDebugLog(@"tap focus %@ scene=%@ changed=%d", s.bid, [s.scene identifier], changed);
+    PLDebugLog(@"tap focus %@ scene=%@ changed=%d", s.bid, PLSceneID(s.scene), changed);
     for (NSString *n in @[@"activate", @"activate:", @"activateWithTransitionContext:", @"setActive:", @"requestFocus", @"requestKeyboardFocus", @"setFocused:", @"makeKeyboardFocus"]) {
         PLInvokeSafe(s.scene, n, YES);
         PLInvokeSafe(s.presenter, n, YES);
@@ -774,7 +781,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     id pres = scene ? PLCreatePresenter(scene, [@"com.ilka.palets.split." stringByAppendingString:s.bid]) : nil;
     UIView *pv = PLPresenterView(pres);
     if (pv) {
-        PLDebugLog(@"scene ready %@ id=%@ tries_left=%ld", s.bid, [scene identifier], (long)n);
+        PLDebugLog(@"scene ready %@ id=%@ tries_left=%ld", s.bid, PLSceneID(scene), (long)n);
         s.scene = scene; s.presenter = pres; s.presView = pv;
         pv.alpha = 0; [s.container insertSubview:pv atIndex:0];
         [self commitLayout]; // регистрирует сцену и задаёт размер её половины; foreground = YES, occluded = NO
@@ -1046,7 +1053,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         s.sceneInsets = [self insetsForIndex:i];
         [self anchorSlot:s atStart:i == 0];
         if (!s.scene) continue;
-        NSString *sid = [s.scene identifier];
+        NSString *sid = PLSceneID(s.scene);
         if (sid) _managed[sid] = s;
         [self pokeScene:s];
     }
@@ -1089,11 +1096,11 @@ static UIView *PLMakeZone(NSString *symbol) {
 
 // Хук FBScene прогоняет через этот метод каждое обновление настроек управляемой сцены,
 // поэтому SpringBoard не может вернуть ей полный экран или отправить её в фон
-- (BOOL)isManagedScene:(id)scene { return _managed[[scene identifier]] != nil; }
+- (BOOL)isManagedScene:(id)scene { return _managed[PLSceneID(scene)] != nil; }
 - (BOOL)splitLandscape { return _landscape && _slots.count == 2; }
 
 - (BOOL)adjustSettings:(id)m forScene:(id)scene {
-    PLSceneSlot *s = _managed[[scene identifier]];
+    PLSceneSlot *s = _managed[PLSceneID(scene)];
     if (!s) return NO;
     // Что пытался выставить SpringBoard (фон / затенение): в лог только при расхождении
     SEL gf = NSSelectorFromString(@"isForeground"), go = NSSelectorFromString(@"isOccluded");
@@ -1109,7 +1116,8 @@ static UIView *PLMakeZone(NSString *symbol) {
 - (void)releaseSlot:(PLSceneSlot *)s foreground:(BOOL)fg {
     id scene = s.scene;
     if (scene) {
-        [_managed removeObjectForKey:[scene identifier]];
+        NSString *sid = PLSceneID(scene);
+        if (sid) [_managed removeObjectForKey:sid]; // removeObjectForKey:nil бросает исключение
         id m = [[scene settings] mutableCopy];
         if (m) {
             CGSize full = _landscape ? _logical : UIScreen.mainScreen.bounds.size; // сцена возвращается в размер текущей ориентации
@@ -1284,7 +1292,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Принудительное пробуждение сцены: деактивация и активация презентера + свежие настройки foreground и frame
 - (void)wakeSlot:(PLSceneSlot *)s {
     if (!s.scene) return;
-    PLDebugLog(@"wakeSlot %@ scene=%@", s.bid, [s.scene identifier]);
+    PLDebugLog(@"wakeSlot %@ scene=%@", s.bid, PLSceneID(s.scene));
     // Презентер НЕ пересоздаётся: уничтожение отвязывает живой IOSurface, и до первого нового кадра окно было бы чёрным.
     // Остаётся один стабильный презентер на слот; обновляются только активация и настройки сцены
     PLCall(s.presenter, @"activate");
