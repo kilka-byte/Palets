@@ -40,7 +40,7 @@ void PLDebugLog(NSString *format, ...) {
 
 #pragma mark - Константы
 
-#define PL_SPLIT_LEVEL   (UIWindowLevelNormal - 1)    // ниже окна клавиатуры (в SpringBoard iOS 18 оно на уровне Normal), но выше рабочего стола; статус-бар и панель (+100) остаются поверх
+#define PL_SPLIT_LEVEL   (UIWindowLevelNormal + 1)    // выше полноэкранных приложений; окна клавиатуры на время Split поднимаются ещё на +1 (liftKeyboardWindows)
 #define PL_OVERLAY_LEVEL (UIWindowLevelNormal + 101)  // выше панели: иконка видна над всем
 
 static const CGFloat kPLGap          = 8;     // тёмный зазор между окнами
@@ -314,6 +314,19 @@ static UIImageView *PLIconView(NSString *bid) {
 }
 @end
 
+#pragma mark - PLDividerView
+
+// Зона касания разделителя: капсула всегда по центру, как бы ни менялись bounds при повороте
+@interface PLDividerView : UIView
+@property (nonatomic, weak) UIView *cap;
+@end
+@implementation PLDividerView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.cap.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+}
+@end
+
 #pragma mark - PLDropOverlay
 
 // Слой предпросмотра: блюр, текущее приложение (живой презентер), две зоны, плавающая иконка
@@ -523,6 +536,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *_focusedSlot;       // окно, в которое тапнули последним (владелец клавиатуры)
     CGFloat _kbHeight;
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
+    NSMapTable<UIWindow *, NSNumber *> *_kbWindowLevels; // исходные уровни окон клавиатуры, поднятых над Split
     CFTimeInterval _unlockGraceUntil; // после разблокировки Split не закрывается: PLFrontBundleID() на миг возвращает nil
     NSUInteger _unlockSeq;           // уникальные идентификаторы презентеров, пересозданных при разблокировке
     // Датчик ориентации: живёт только пока открыт Split и не заблокирован экран
@@ -752,7 +766,29 @@ static UIView *PLMakeZone(NSString *symbol) {
 }
 
 // Клавиатура (системная или сторонняя) рисуется выше окна Split, а её высота уходит в нижний inset окна в фокусе
+// Все системные окна клавиатуры (штатная, сторонняя, UITextEffectsWindow) поднимаются строго выше окна Split.
+// Исходные уровни запоминаются и возвращаются при закрытии Split
+- (void)liftKeyboardWindows {
+    if (!_splitWin) return;
+    if (!_kbWindowLevels) _kbWindowLevels = [NSMapTable weakToStrongObjectsMapTable];
+    NSMutableArray<UIWindow *> *all = [NSMutableArray array];
+    [all addObjectsFromArray:self.windowScene.windows ?: @[]];
+    for (UIWindow *w in UIApplication.sharedApplication.windows) if (![all containsObject:w]) [all addObject:w];
+    for (UIWindow *w in all) {
+        NSString *cn = NSStringFromClass(w.class);
+        if (![cn isEqualToString:@"UIRemoteKeyboardWindow"] && ![cn isEqualToString:@"UITextEffectsWindow"] && ![cn containsString:@"Keyboard"]) continue;
+        if (![_kbWindowLevels objectForKey:w]) [_kbWindowLevels setObject:@(w.windowLevel) forKey:w];
+        UIWindowLevel want = _splitWin.windowLevel + 1;
+        if (w.windowLevel < want) { PLDebugLog(@"keyboard window %@ level %.1f -> %.1f", cn, w.windowLevel, want); w.windowLevel = want; }
+    }
+}
+- (void)restoreKeyboardWindows {
+    for (UIWindow *w in _kbWindowLevels.keyEnumerator.allObjects) w.windowLevel = [[_kbWindowLevels objectForKey:w] doubleValue];
+    [_kbWindowLevels removeAllObjects];
+}
+
 - (void)keyboardChanged:(NSNotification *)n {
+    [self liftKeyboardWindows];
     CGRect end = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     PLDebugLog(@"keyboard frame=%@ focused=%@", NSStringFromCGRect(end), _focusedSlot.bid);
     BOOL visible = CGRectIntersectsRect(end, UIScreen.mainScreen.bounds) && end.size.height > 0;
@@ -821,13 +857,16 @@ static UIView *PLMakeZone(NSString *symbol) {
     _kbHeight = 0; _focusedSlot = nil;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardChanged:)
                                                  name:UIKeyboardWillChangeFrameNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardChanged:)
+                                                 name:UIKeyboardDidShowNotification object:nil];
+    [self liftKeyboardWindows];
     UIView *root = _splitWin.rootViewController.view;
     _content = [[UIView alloc] initWithFrame:root.bounds];
     _content.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [root addSubview:_content];
 
     // Зона касания шире капсулы; внутри стеклянная капсула 36×5 (в альбоме 5×36), размеры задаёт applyLayout
-    _divider = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kPLDivHitW, kPLDivHitH)];
+    _divider = [[PLDividerView alloc] initWithFrame:CGRectMake(0, 0, kPLDivHitW, kPLDivHitH)];
     _divider.backgroundColor = UIColor.clearColor;
     UIVisualEffect *fx = self.effectProvider ? self.effectProvider() : [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
     _cap = [[UIVisualEffectView alloc] initWithEffect:fx];
@@ -838,6 +877,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     if (self.shapeStyler) self.shapeStyler(_cap, kPLDivH / 2);
     else { _cap.clipsToBounds = YES; _cap.layer.cornerRadius = kPLDivH / 2; _cap.layer.cornerCurve = kCACornerCurveContinuous; }
     [_divider addSubview:_cap];
+    ((PLDividerView *)_divider).cap = _cap;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dividerPan:)];
     UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dividerDoubleTap:)];
     dt.numberOfTapsRequired = 2;
@@ -926,7 +966,21 @@ static UIView *PLMakeZone(NSString *symbol) {
 
 - (CGSize)logicalSizeOf:(UIView *)c { return c.bounds.size; }
 
+// Окно Split уже развёрнуто UIKit/SpringBoard (winBounds = 896×414), а UIScenePresenter сам доворачивает картинку сцены под её
+// interfaceOrientation. Если сказать сцене «альбом», доворот применяется второй раз и приложение лежит на боку (скриншоты).
+// Поэтому сцене всегда передаётся Portrait, а альбомная геометрия задаётся только frame и safe area в осях окна.
+// Если на устройстве картинка окажется повёрнутой наоборот, поставь 1: сцена тогда следует ориентации окна
+#define PL_SCENE_FOLLOWS_WINDOW 0
 - (UIInterfaceOrientation)sceneOrientation {
+#if PL_SCENE_FOLLOWS_WINDOW
+    if (!_landscape) return UIInterfaceOrientationPortrait;
+    return UIInterfaceOrientationIsLandscape(_ori) ? _ori : UIInterfaceOrientationLandscapeRight;
+#else
+    return UIInterfaceOrientationPortrait;
+#endif
+}
+// Настоящая ориентация устройства: именно в неё сцена возвращается при закрытии Split, чтобы приложение стало обычным
+- (UIInterfaceOrientation)realOrientation {
     if (!_landscape) return UIInterfaceOrientationPortrait;
     return UIInterfaceOrientationIsLandscape(_ori) ? _ori : UIInterfaceOrientationLandscapeRight;
 }
@@ -967,8 +1021,11 @@ static UIView *PLMakeZone(NSString *symbol) {
     }
     CACornerMask top = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner, bottom = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     CACornerMask left = kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner, right = kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner;
-    if (!_landscape) { _slots[0].container.layer.maskedCorners = bottom; _slots[1].container.layer.maskedCorners = top; }
-    else { _slots[0].container.layer.maskedCorners = right; _slots[1].container.layer.maskedCorners = left; }
+    // Первое окно (верхнее/левое) скруглено со всех четырёх сторон, второе только по краю у разделителя
+    CACornerMask all = top | bottom;
+    (void)right;
+    _slots[0].container.layer.maskedCorners = all;
+    _slots[1].container.layer.maskedCorners = _landscape ? left : top;
 }
 
 // Длина полезной оси (без safeArea и зазора)
@@ -992,7 +1049,9 @@ static UIView *PLMakeZone(NSString *symbol) {
     // Жёстко: 36×5 в портрете, 5×36 в альбоме; без трансформаций и авторазмера
     _cap.autoresizingMask = UIViewAutoresizingNone;
     _cap.transform = CGAffineTransformIdentity;
-    _cap.frame = CGRectMake((_divider.bounds.size.width - dw) / 2, (_divider.bounds.size.height - dh) / 2, dw, dh);
+    _cap.bounds = CGRectMake(0, 0, dw, dh);  // размер капсулы задаётся bounds, положение только center
+    _cap.center = CGPointMake(_divider.bounds.size.width * 0.5, _divider.bounds.size.height * 0.5);
+    [_divider setNeedsLayout];
     [self anchorSlot:t atStart:YES]; [self anchorSlot:bm atStart:NO];
 }
 
@@ -1100,7 +1159,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         id m = [[scene settings] mutableCopy];
         if (m) {
             CGSize full = _landscape ? _logical : UIScreen.mainScreen.bounds.size; // сцена возвращается в размер текущей ориентации
-            PLApplySettings(m, CGRectMake(0, 0, full.width, full.height), _ins, fg, [self sceneOrientation]);
+            PLApplySettings(m, CGRectMake(0, 0, full.width, full.height), _ins, fg, [self realOrientation]);
             [scene updateSettings:m withTransitionContext:nil completion:nil];
         }
     }
@@ -1355,6 +1414,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     _epoch++;
     [_shield removeFromSuperview]; _shield = nil; _shieldSlot = nil; _lockHidden = NO;
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillChangeFrameNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardDidShowNotification object:nil];
+    [self restoreKeyboardWindows];
     [self stopMotion];
     for (PLSceneSlot *sl in _slots) { [sl.blur removeFromSuperview]; sl.blur = nil; }
     _focusedSlot = nil; _kbHeight = 0; _shrinkIdx = -1;
