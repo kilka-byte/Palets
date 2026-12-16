@@ -7,6 +7,7 @@
 #import "PLWindowManager.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <CoreMotion/CoreMotion.h>
 
 #pragma mark - Диагностический лог
 
@@ -39,7 +40,7 @@ void PLDebugLog(NSString *format, ...) {
 
 #pragma mark - Константы
 
-#define PL_SPLIT_LEVEL   (UIWindowLevelNormal + 2)    // ниже статус-бара, Home Bar, клавиатур (в т.ч. сторонних) и панели (+100)
+#define PL_SPLIT_LEVEL   (UIWindowLevelNormal + 0.5)  // выше окон приложений, но ниже окна клавиатуры (по логу клавиатура рисовалась под +2), статус-бара и панели (+100)
 #define PL_OVERLAY_LEVEL (UIWindowLevelNormal + 101)  // выше панели: иконка видна над всем
 
 static const CGFloat kPLGap          = 8;     // тёмный зазор между окнами
@@ -179,10 +180,40 @@ static void PLInvokeSafe(id obj, NSString *name, BOOL arg) {
     NSMethodSignature *sig = nil;
     @try { sig = [NSMethodSignature signatureWithObjCTypes:enc]; } @catch (NSException *e) { sig = nil; }
     if (!sig || sig.methodReturnType[0] != 'v') { PLDebugLog(@"focus: %@ пропущен (сигнатура %s)", name, enc); return; }
-    if (sig.numberOfArguments == 2) { ((void (*)(id, SEL))objc_msgSend)(obj, sel); PLDebugLog(@"focus: вызван %@", name); }
-    else if (sig.numberOfArguments == 3 && ([sig getArgumentTypeAtIndex:2][0] == 'B' || [sig getArgumentTypeAtIndex:2][0] == 'c')) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, arg); PLDebugLog(@"focus: вызван %@%d", name, arg);
-    } else PLDebugLog(@"focus: %@ пропущен (аргументы %s)", name, enc);
+    if (sig.numberOfArguments == 2) { ((void (*)(id, SEL))objc_msgSend)(obj, sel); PLDebugLog(@"focus: вызван %@", name); return; }
+    if (sig.numberOfArguments == 3) {
+        char t = [sig getArgumentTypeAtIndex:2][0];
+        if (t == 'B' || t == 'c') { ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, arg); PLDebugLog(@"focus: вызван %@%d", name, arg); return; }
+        if (t == '@') { ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, nil); PLDebugLog(@"focus: вызван %@nil", name); return; } // контекст/опции необязательны
+    }
+    PLDebugLog(@"focus: %@ пропущен (аргументы %s)", name, enc);
+}
+
+// Метод void с одним объектным аргументом (сцена); сигнатура проверяется
+static void PLInvokeWithObject(id obj, NSString *name, id arg) {
+    if (!obj || !arg) return;
+    SEL sel = NSSelectorFromString(name);
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return;
+    NSMethodSignature *sig = nil;
+    @try { sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)]; } @catch (NSException *e) { sig = nil; }
+    if (!sig || sig.methodReturnType[0] != 'v' || sig.numberOfArguments != 3 || [sig getArgumentTypeAtIndex:2][0] != '@') return;
+    ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, arg);
+    PLDebugLog(@"focus: вызван %@ со сценой", name);
+}
+
+// Полный список селекторов объекта (до 80), для контроллеров, чьи имена заранее неизвестны
+static void PLLogAllSelectors(id obj, NSString *label) {
+    if (!obj) { PLDebugLog(@"selectors[%@]: объекта нет", label); return; }
+    Class c = object_getClass(obj);
+    NSMutableArray *names = [NSMutableArray array];
+    for (Class k = c; k && k != NSObject.class; k = class_getSuperclass(k)) {
+        unsigned n = 0; Method *list = class_copyMethodList(k, &n);
+        for (unsigned i = 0; i < n; i++) [names addObject:NSStringFromSelector(method_getName(list[i]))];
+        free(list);
+    }
+    PLDebugLog(@"selectors[%@ %@] (%lu): %@", label, NSStringFromClass(c), (unsigned long)names.count,
+               [[names subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)80, names.count))] componentsJoinedByString:@", "]);
 }
 
 
@@ -485,6 +516,14 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *_focusedSlot;       // окно, в которое тапнули последним (владелец клавиатуры)
     CGFloat _kbHeight;
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
+    CFTimeInterval _unlockGraceUntil; // после разблокировки Split не закрывается: PLFrontBundleID() на миг возвращает nil
+    NSUInteger _unlockSeq;           // уникальные идентификаторы презентеров, пересозданных при разблокировке
+    // Датчик ориентации: живёт только пока открыт Split и не заблокирован экран
+    CMMotionManager *_motion;
+    double _lpX, _lpY, _lpZ;         // сглаженный вектор гравитации
+    NSInteger _gyroSamples;
+    BOOL _gyroVerified;
+    UIInterfaceOrientation _sensorOri;
     CGFloat _ratio, _panStart, _lastSnap;
     BOOL _swapping, _closing, _lockHidden;
     UIView *_shield;            // матовая карточка поверх первого окна на время запуска второго
@@ -501,9 +540,10 @@ static UIView *PLMakeZone(NSString *symbol) {
 }
 - (instancetype)init {
     self = [super init];
-    if (self) { _managed = [NSMutableDictionary dictionary]; _lastSnap = -1; _ori = UIInterfaceOrientationPortrait; _shrinkIdx = -1; }
+    if (self) { _managed = [NSMutableDictionary dictionary]; _lastSnap = -1; _ori = UIInterfaceOrientationPortrait; _sensorOri = UIInterfaceOrientationPortrait; _shrinkIdx = -1; }
     return self;
 }
+- (UIInterfaceOrientation)sensorOrientation { return _sensorOri; }
 - (BOOL)dragActive { return _dragging; }
 - (BOOL)splitActive { return _slots.count == 2; }
 - (BOOL)hasManagedScenes { return _managed.count > 0; }
@@ -682,6 +722,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         PLLogSelectors(wsCls, @"SBMainWorkspace(class)");
         id ws = [wsCls respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(wsCls, @selector(sharedInstance)) : nil;
         PLLogSelectors(ws, @"SBMainWorkspace");
+        PLLogAllSelectors(PLGet(ws, @"keyboardFocusController"), @"keyboardFocusController");
         Class fm = objc_getClass("FBSceneManager");
         id mgr = [fm respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(fm, @selector(sharedInstance)) : nil;
         PLLogSelectors(mgr, @"FBSceneManager");
@@ -693,11 +734,16 @@ static UIView *PLMakeZone(NSString *symbol) {
     BOOL changed = _focusedSlot != s;
     _focusedSlot = s;
     PLDebugLog(@"tap focus %@ scene=%@ changed=%d", s.bid, [s.scene identifier], changed);
-    for (NSString *n in @[@"activate", @"setActive:", @"requestFocus", @"requestKeyboardFocus", @"setFocused:", @"makeKeyboardFocus"]) {
+    for (NSString *n in @[@"activate", @"activate:", @"activateWithTransitionContext:", @"setActive:", @"requestFocus", @"requestKeyboardFocus", @"setFocused:", @"makeKeyboardFocus"]) {
         PLInvokeSafe(s.scene, n, YES);
         PLInvokeSafe(s.presenter, n, YES);
     }
     PLCall(s.presenter, @"activate");
+    // Реальный контроллер фокуса клавиатуры SpringBoard: передаём ему сцену нажатого окна (только методы с проверенной сигнатурой)
+    Class wsCls = objc_getClass("SBMainWorkspace");
+    id ws = [wsCls respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(wsCls, @selector(sharedInstance)) : nil;
+    id kfc = PLGet(ws, @"keyboardFocusController");
+    for (NSString *n in @[@"setFocusedScene:", @"setKeyboardFocusScene:", @"setKeyboardFocusedScene:", @"_setKeyboardFocusScene:", @"requestKeyboardFocusForScene:"]) PLInvokeWithObject(kfc, n, s.scene);
     if (changed) { [self commitLayout]; [self pokeScene:s]; } // оба окна: foreground = YES, occluded = NO; владелец клавиатуры получает свой inset
 }
 
@@ -793,6 +839,79 @@ static UIView *PLMakeZone(NSString *symbol) {
     [_divider addGestureRecognizer:pan]; [_divider addGestureRecognizer:dt];
     [_content addSubview:_divider];
     [self refreshMetrics];
+    [self startMotion];
+}
+
+#pragma mark Датчик ориентации (CoreMotion)
+
+// Гибрид: если гироскоп есть и реально отвечает, берём вектор гравитации из CMDeviceMotion; если он неисправен
+// (rotationRate всегда ровно 0, как на тестовом iPhone 11), переходим на акселерометр с программным фильтром низких частот
+- (void)startMotion {
+    if (_motion) return;
+    CMMotionManager *mm = [CMMotionManager new];
+    _motion = mm;
+    _gyroSamples = 0; _gyroVerified = NO;
+    _lpX = 0; _lpY = -1; _lpZ = 0;
+    _sensorOri = UIInterfaceOrientationIsLandscape(_ori) ? _ori : UIInterfaceOrientationPortrait;
+    __weak typeof(self) weakSelf = self;
+    if (mm.deviceMotionAvailable && mm.gyroAvailable) {
+        mm.deviceMotionUpdateInterval = 0.15;
+        [mm startDeviceMotionUpdatesToQueue:NSOperationQueue.mainQueue withHandler:^(CMDeviceMotion *m, NSError *err) {
+            typeof(self) s = weakSelf; if (!s || !m) return;
+            if (!s->_gyroVerified) {
+                CMRotationRate r = m.rotationRate;
+                if (fabs(r.x) + fabs(r.y) + fabs(r.z) > 1e-6) s->_gyroVerified = YES;
+                else if (++s->_gyroSamples >= 8) { // ~1.2 с сплошных нулей: гироскоп мёртв
+                    PLDebugLog(@"motion: гироскоп не отвечает, переходим на акселерометр");
+                    [s startAccelerometerFallback];
+                    return;
+                }
+                if (!s->_gyroVerified) return;
+            }
+            [s feedGravityX:m.gravity.x y:m.gravity.y z:m.gravity.z];
+        }];
+        PLDebugLog(@"motion: deviceMotion (гироскоп + акселерометр)");
+    } else {
+        [self startAccelerometerFallback];
+    }
+}
+
+- (void)startAccelerometerFallback {
+    CMMotionManager *mm = _motion;
+    if (!mm) return;
+    [mm stopDeviceMotionUpdates];
+    if (!mm.accelerometerAvailable) { PLDebugLog(@"motion: акселерометр недоступен"); return; }
+    mm.accelerometerUpdateInterval = 0.15;
+    __weak typeof(self) weakSelf = self;
+    [mm startAccelerometerUpdatesToQueue:NSOperationQueue.mainQueue withHandler:^(CMAccelerometerData *d, NSError *err) {
+        if (d) [weakSelf feedGravityX:d.acceleration.x y:d.acceleration.y z:d.acceleration.z];
+    }];
+    PLDebugLog(@"motion: акселерометр с фильтром");
+}
+
+- (void)stopMotion {
+    [_motion stopDeviceMotionUpdates];
+    [_motion stopAccelerometerUpdates];
+    _motion = nil;
+}
+
+// Для портрета y ≈ -1, для устройства LandscapeLeft x ≈ -1, для LandscapeRight x ≈ +1 (и для акселерометра, и для gravity)
+- (void)feedGravityX:(double)x y:(double)y z:(double)z {
+    const double a = 0.2; // low-pass
+    _lpX += a * (x - _lpX); _lpY += a * (y - _lpY); _lpZ += a * (z - _lpZ);
+    if (fabs(_lpZ) > 0.85) return; // лежит экраном вверх/вниз: ориентацию не меняем
+    UIInterfaceOrientation n = _sensorOri;
+    // Гистерезис: переключаемся только при уверенном наклоне > 0.65 g и преобладании оси
+    if (_lpY < -0.65 && fabs(_lpY) > fabs(_lpX)) n = UIInterfaceOrientationPortrait; // перевёрнутый портрет не поддерживается
+    else if (_lpX < -0.65 && fabs(_lpX) > fabs(_lpY)) n = UIInterfaceOrientationLandscapeRight; // устройство LandscapeLeft = интерфейс LandscapeRight
+    else if (_lpX > 0.65 && fabs(_lpX) > fabs(_lpY)) n = UIInterfaceOrientationLandscapeLeft;
+    if (n == _sensorOri) return;
+    _sensorOri = n;
+    PLDebugLog(@"motion: ориентация %ld (g=%.2f %.2f %.2f)", (long)n, _lpX, _lpY, _lpZ);
+    if (self.onSensorOrientationChange) self.onSensorOrientationChange();
+    // Синхронизация с реальными bounds окна: если UIKit уже развернул окно, раскладка подтягивается сразу
+    CGSize wb = _splitWin.bounds.size;
+    if (_splitWin && _slots.count == 2 && (wb.width > wb.height) != _landscape) { [self refreshMetrics]; [self applyLayout]; [self commitLayout]; }
 }
 
 #pragma mark Ориентация
@@ -1113,16 +1232,19 @@ static UIView *PLMakeZone(NSString *symbol) {
         if (_lockHidden) return;
         _lockHidden = YES; // с этого момента хук не удерживает сцены в foreground
         for (PLSceneSlot *s in _slots) PLCall(s.presenter, @"deactivate");
+        [self stopMotion]; // датчик не работает при заблокированном экране
         _splitWin.hidden = YES;
         return;
     }
     if (!_lockHidden) return;
     _lockHidden = NO;
+    _unlockGraceUntil = CACurrentMediaTime() + 1.2; // защитное окно для dismissSplitIfHome
     _splitWin.hidden = NO;
+    [self startMotion];
     // Разблокировка: окна на 0.3 с закрыты матовыми карточками, презентеры пересоздаются сразу и контрольно через 0.25 с
     NSArray<PLSceneSlot *> *slots = [_slots copy];
     NSMutableArray<UIView *> *cards = [NSMutableArray array];
-    for (PLSceneSlot *s in slots) { [cards addObject:[self addShieldCardToSlot:s]]; [self wakeSlot:s]; }
+    for (PLSceneSlot *s in slots) { [cards addObject:[self addShieldCardToSlot:s]]; [self recreatePresenterForSlot:s]; }
     NSUInteger ep = _epoch;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1137,7 +1259,26 @@ static UIView *PLMakeZone(NSString *symbol) {
 // На рабочем столе нет переднего приложения; при разблокировке SpringBoard может на миг показать его заново
 - (void)dismissSplitIfHome {
     if (!_splitWin || _lockHidden || PLFrontBundleID()) return;
+    if (CACurrentMediaTime() < _unlockGraceUntil) return; // сразу после разблокировки передний план на миг пуст, Split не закрываем
     [self dismissSplitAnimated:NO];
+}
+
+// Новый презентер с уникальным id вместо оставшегося от сна: старый после блокировки теряет привязку к буферу экрана.
+// Сначала создаётся и вставляется новый, потом уничтожается старый
+- (void)recreatePresenterForSlot:(PLSceneSlot *)s {
+    if (!s.scene) return;
+    id fresh = PLCreatePresenter(s.scene, [NSString stringWithFormat:@"com.ilka.palets.unlock.%lu", (unsigned long)(++_unlockSeq)]);
+    UIView *fv = PLPresenterView(fresh);
+    if (!fv) { PLDestroyPresenter(fresh); return; }
+    UIView *old = s.presView;
+    [s.container insertSubview:fv atIndex:0]; // под карточкой-щитом
+    PLDestroyPresenter(s.presenter);
+    [old removeFromSuperview];
+    s.presenter = fresh; s.presView = fv;
+    NSUInteger idx = [_slots indexOfObject:s];
+    if (idx != NSNotFound) [self anchorSlot:s atStart:idx == 0];
+    PLDebugLog(@"unlock: презентер %@ пересоздан", s.bid);
+    [self pokeScene:s];
 }
 
 // Принудительное пробуждение сцены: деактивация и активация презентера + свежие настройки foreground и frame
@@ -1236,6 +1377,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     _epoch++;
     [_shield removeFromSuperview]; _shield = nil; _shieldSlot = nil; _lockHidden = NO;
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillChangeFrameNotification object:nil];
+    [self stopMotion];
     for (PLSceneSlot *sl in _slots) { [sl.blur removeFromSuperview]; sl.blur = nil; }
     _focusedSlot = nil; _kbHeight = 0; _shrinkIdx = -1;
     UIWindow *w = _splitWin;
