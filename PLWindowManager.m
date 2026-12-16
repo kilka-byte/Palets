@@ -159,56 +159,6 @@ static NSInteger PLInt(id target, NSString *name, NSInteger def) {
     return [target respondsToSelector:sel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(target, sel) : def;
 }
 
-// Имена селекторов с «focus/keyboard/active/key» у класса: показывают, что на этой версии iOS можно вызвать
-static void PLLogSelectors(id obj, NSString *label) {
-    if (!obj) { PLDebugLog(@"selectors[%@]: объекта нет", label); return; }
-    Class c = object_isClass(obj) ? obj : object_getClass(obj);
-    NSMutableArray *names = [NSMutableArray array];
-    for (Class k = c; k && k != NSObject.class; k = class_getSuperclass(k)) {
-        unsigned n = 0; Method *list = class_copyMethodList(k, &n);
-        for (unsigned i = 0; i < n; i++) {
-            NSString *nm = NSStringFromSelector(method_getName(list[i]));
-            NSString *l = nm.lowercaseString;
-            if ([l containsString:@"focus"] || [l containsString:@"keyboard"] || [l containsString:@"activ"] || [l containsString:@"keywindow"]) [names addObject:nm];
-        }
-        free(list);
-    }
-    PLDebugLog(@"selectors[%@ %@] (%lu): %@", label, NSStringFromClass(c), (unsigned long)names.count,
-               [[names subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)60, names.count))] componentsJoinedByString:@", "]);
-}
-
-// Вызов только тех методов, чья сигнатура известна: void без аргументов или void с одним BOOL
-static void PLInvokeSafe(id obj, NSString *name, BOOL arg) {
-    if (!obj) return;
-    SEL sel = NSSelectorFromString(name);
-    Method m = class_getInstanceMethod(object_getClass(obj), sel);
-    if (!m) return;
-    const char *enc = method_getTypeEncoding(m);
-    NSMethodSignature *sig = nil;
-    @try { sig = [NSMethodSignature signatureWithObjCTypes:enc]; } @catch (NSException *e) { sig = nil; }
-    if (!sig || sig.methodReturnType[0] != 'v') { PLDebugLog(@"focus: %@ пропущен (сигнатура %s)", name, enc); return; }
-    if (sig.numberOfArguments == 2) { ((void (*)(id, SEL))objc_msgSend)(obj, sel); PLDebugLog(@"focus: вызван %@", name); return; }
-    if (sig.numberOfArguments == 3) {
-        char t = [sig getArgumentTypeAtIndex:2][0];
-        if (t == 'B' || t == 'c') { ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, sel, arg); PLDebugLog(@"focus: вызван %@%d", name, arg); return; }
-        if (t == '@') { ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, nil); PLDebugLog(@"focus: вызван %@nil", name); return; } // контекст/опции необязательны
-    }
-    PLDebugLog(@"focus: %@ пропущен (аргументы %s)", name, enc);
-}
-
-// Метод void с одним объектным аргументом (сцена); сигнатура проверяется
-static void PLInvokeWithObject(id obj, NSString *name, id arg) {
-    if (!obj || !arg) return;
-    SEL sel = NSSelectorFromString(name);
-    Method m = class_getInstanceMethod(object_getClass(obj), sel);
-    if (!m) return;
-    NSMethodSignature *sig = nil;
-    @try { sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)]; } @catch (NSException *e) { sig = nil; }
-    if (!sig || sig.methodReturnType[0] != 'v' || sig.numberOfArguments != 3 || [sig getArgumentTypeAtIndex:2][0] != '@') return;
-    ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, arg);
-    PLDebugLog(@"focus: вызван %@ со сценой", name);
-}
-
 // Полный список селекторов объекта (до 80), для контроллеров, чьи имена заранее неизвестны
 static void PLLogAllSelectors(id obj, NSString *label) {
     if (!obj) { PLDebugLog(@"selectors[%@]: объекта нет", label); return; }
@@ -245,6 +195,11 @@ static void PLApplySettings(id m, CGRect frame, UIEdgeInsets insets, BOOL foregr
     if ([m respondsToSelector:sx]) ((void (*)(id, SEL, BOOL))objc_msgSend)(m, sx, !foreground);
     SEL sd = NSSelectorFromString(@"setDeactivationReasons:");
     if (foreground && [m respondsToSelector:sd]) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(m, sd, (NSUInteger)0);
+    // Дополнительные поля, по которым приложение отступает от выреза (только если такие сеттеры есть на этой версии iOS)
+    SEL sp = NSSelectorFromString(@"setPeripheryInsets:");
+    if ([m respondsToSelector:sp]) ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(m, sp, insets);
+    SEL sb = NSSelectorFromString(@"setStatusBarHeight:");
+    if ([m respondsToSelector:sb]) ((void (*)(id, SEL, CGFloat))objc_msgSend)(m, sb, insets.top);
     NSString *insetName = ori == UIInterfaceOrientationLandscapeLeft ? @"setSafeAreaInsetsLandscapeLeft:" :
                           ori == UIInterfaceOrientationLandscapeRight ? @"setSafeAreaInsetsLandscapeRight:" : @"setSafeAreaInsetsPortrait:";
     SEL si = NSSelectorFromString(insetName);
@@ -295,23 +250,15 @@ static UIImageView *PLIconView(NSString *bid) {
 // Закрытые методы менеджера, которые нужны контроллеру и жестам
 @class PLSceneSlot;
 @interface PLWindowManager () <UIGestureRecognizerDelegate>
-- (void)focusSlot:(PLSceneSlot *)slot;
-- (void)rootViewController:(UIViewController *)vc willTransitionToSize:(CGSize)size coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator;
-@end
-
-@implementation PLWMRootViewController
-- (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; _barStyle = UIStatusBarStyleDarkContent; }
-// Нативный автоповорот: UIKit сам плавно разворачивает окно, а менеджер перестраивает раскладку внутри анимации
-- (BOOL)shouldAutorotate { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAllButUpsideDown; }
-// Системные часы, индикаторы и Home Bar остаются поверх окон Split View
-- (BOOL)prefersStatusBarHidden { return [PLWindowManager shared].splitLandscape; } // портрет: виден, альбом: скрыт
-- (UIStatusBarAnimation)preferredStatusBarUpdateAnimation { return UIStatusBarAnimationFade; }
-- (UIStatusBarStyle)preferredStatusBarStyle { return _barStyle; }
-- (BOOL)prefersHomeIndicatorAutoHidden { return NO; }
-- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
-    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-    [[PLWindowManager shared] rootViewController:self willTransitionToSize:size coordinator:coordinator];
+- (void)focusSlot:(PLSceneSlot *)s {
+    // Только запоминаем окно в фокусе. Вызовы activate:/activateWithTransitionContext: на FBScene и передача сцены в
+    // SBKeyboardFocusCoordinator (там нужен FBSSceneIdentityToken, а не FBScene) роняли SpringBoard в Safe Mode, поэтому убраны совсем
+    static CFTimeInterval lastTime; CFTimeInterval now = CACurrentMediaTime();
+    if (_focusedSlot == s && now - lastTime < 0.4) return; // hitTest вызывается на каждое касание
+    lastTime = now;
+    BOOL changed = _focusedSlot != s;
+    _focusedSlot = s;
+    if (changed) PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
 }
 @end
 
@@ -769,11 +716,34 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Клавиатура (системная или сторонняя) рисуется выше окна Split, а её высота уходит в нижний inset окна в фокусе
 // Все системные окна клавиатуры (штатная, сторонняя, UITextEffectsWindow) поднимаются строго выше окна Split.
 // Исходные уровни запоминаются и возвращаются при закрытии Split
-- (void)liftKeyboardWindows {
+// Диагностика окон клавиатуры: сцены, классы и уровни окон, контроллер InputUI. Только чтение, один раз за сессию
+- (void)logKeyboardDiagnosticsOnce {
+    static BOOL done; if (done) return; done = YES;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *ws = (UIWindowScene *)sc;
+        NSMutableArray *rows = [NSMutableArray array];
+        for (UIWindow *w in ws.windows) [rows addObject:[NSString stringWithFormat:@"%@@%.1f%@", NSStringFromClass(w.class), w.windowLevel, w.hidden ? @"(h)" : @""]];
+        PLDebugLog(@"kbdiag scene=%@ role=%@ windows=%@", ws.session.persistentIdentifier, ws.session.role, [rows componentsJoinedByString:@", "]);
+    }
+    for (UIWindow *w in UIApplication.sharedApplication.windows) PLDebugLog(@"kbdiag app window %@ level=%.1f key=%d", NSStringFromClass(w.class), w.windowLevel, w.isKeyWindow);
+    Class wsCls = objc_getClass("SBMainWorkspace");
+    id wsp = [wsCls respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(wsCls, @selector(sharedInstance)) : nil;
+    id kfc = PLGet(wsp, @"keyboardFocusController");
+    id inputUI = PLGet(kfc, @"inputUISceneController");
+    PLDebugLog(@"kbdiag presentingKeyboardProcessIdentifier=%@", PLGet(kfc, @"presentingKeyboardProcessIdentifier"));
+    PLLogAllSelectors(inputUI, @"inputUISceneController");
+}
+
+// Системные окна клавиатуры любых сцен приложения поднимаются над Split на время показа и возвращаются при скрытии.
+// Окно процесса InputUI, если SpringBoard его не держит, здесь не найдётся; точные данные даст kbdiag в логе
+- (void)liftKeyboardWindowsRaise:(BOOL)raise {
     if (!_splitWin) return;
+    if (!raise) { [self restoreKeyboardWindows]; return; }
     if (!_kbWindowLevels) _kbWindowLevels = [NSMapTable weakToStrongObjectsMapTable];
     NSMutableArray<UIWindow *> *all = [NSMutableArray array];
-    [all addObjectsFromArray:self.windowScene.windows ?: @[]];
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
+        if ([sc isKindOfClass:UIWindowScene.class]) [all addObjectsFromArray:((UIWindowScene *)sc).windows];
     for (UIWindow *w in UIApplication.sharedApplication.windows) if (![all containsObject:w]) [all addObject:w];
     for (UIWindow *w in all) {
         NSString *cn = NSStringFromClass(w.class);
@@ -793,15 +763,11 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLDebugLog(@"keyboard frame=%@ focused=%@", NSStringFromCGRect(end), _focusedSlot.bid);
     BOOL visible = CGRectIntersectsRect(end, UIScreen.mainScreen.bounds) && end.size.height > 0;
     CGFloat h = visible ? end.size.height : 0;
-    // Окно клавиатуры живёт в процессе com.apple.InputUI и перебором windows не находится. Пока клавиатура на экране,
-    // Split опускается под него; как только скрылась, сразу возвращается над приложениями
-    if (_splitWin) {
-        UIWindowLevel want = h > 0 ? UIWindowLevelNormal - 1 : UIWindowLevelNormal + 1;
-        if (_splitWin.windowLevel != want) { _splitWin.windowLevel = want; PLDebugLog(@"split level -> %.1f (kb=%.0f)", want, h); }
-    }
-    if (fabs(h - _kbHeight) < 0.5) return;
+    // Уровень окна Split не меняется и нижний inset не подменяется: иначе нижнее приложение сжимается и заливается блюром.
+    // Для диагностики один раз пишем в лог, какие окна и сцены видит SpringBoard (окно клавиатуры из InputUI)
+    if (h > 0) [self logKeyboardDiagnosticsOnce];
+    [self liftKeyboardWindowsRaise:h > 0];
     _kbHeight = h;
-    if (_slots.count == 2) [self commitLayout];
 }
 
 // Пока сцена нового приложения не создана, слот показывает его иконку
@@ -1050,6 +1016,9 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Раскладка без анимации: вызывается и во время жеста
 - (void)applyLayout {
     if (!_splitWin || _slots.count != 2) return;
+    // Статус-бар: в портрете виден, в альбоме скрыт (setNeedsStatusBarAppearanceUpdate при смене состояния)
+    static BOOL lastHidden; BOOL hiddenNow = _landscape;
+    if (hiddenNow != lastHidden) { lastHidden = hiddenNow; UIViewController *rvc = _splitWin.rootViewController; [UIView animateWithDuration:0.25 animations:^{ [rvc setNeedsStatusBarAppearanceUpdate]; }]; }
     PLSplitFrames f = PLSplitLayout(_logical, _ins, _ratio, _landscape);
     PLSceneSlot *t = _slots[0], *bm = _slots[1];
     [self applyCorners];
@@ -1099,11 +1068,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     UIEdgeInsets e;
     if (!_landscape) e = i == 0 ? UIEdgeInsetsMake(_ins.top, 0, 0, 0) : UIEdgeInsetsMake(0, 0, _ins.bottom, 0);
     else e = i == 0 ? UIEdgeInsetsMake(0, _ins.left, _ins.bottom, 0) : UIEdgeInsetsMake(0, 0, _ins.bottom, _ins.right);
-    PLSceneSlot *s = _slots[i];
-    BOOL lower = _landscape || i == 1; // в портрете клавиатура перекрывает только нижнее окно
-    BOOL owner = _focusedSlot ? _focusedSlot == s : i == 1;
-    if (_kbHeight > 0 && lower && owner) e.bottom = MAX(e.bottom, MIN(_kbHeight, [self logicalSizeOf:s.container].height));
-    return e;
+    return e; // высота клавиатуры сюда не добавляется: она ломала вёрстку нижнего окна
 }
 
 // Фиксация раскладки: размеры и safeArea уходят в FBSMutableSceneSettings обеих сцен
