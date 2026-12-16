@@ -9,7 +9,7 @@ TWEAK_NAME = Palets
 # Оконный менеджер вынесен в отдельный модуль, Tweak.x остаётся тонким
 Palets_FILES = Tweak.x PLWindowManager.m
 Palets_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-Palets_FRAMEWORKS = UIKit
+Palets_FRAMEWORKS = UIKit CoreMotion
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 SUBPROJECTS += paletsprefs
