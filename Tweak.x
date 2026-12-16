@@ -638,10 +638,8 @@ static BOOL PLTrimLandscape(void) {
     if (wm.splitActive) {
         // Сцены Split принудительно держат свою ориентацию, поэтому активная сцена ничего не говорит: решает устройство.
         // Лежит на столе (FaceUp/FaceDown) или неизвестно: остаёмся в текущей раскладке
-        UIDeviceOrientation d = UIDevice.currentDevice.orientation;
-        if (UIDeviceOrientationIsLandscape(d)) return YES;
-        if (d == UIDeviceOrientationPortrait) return NO; // PortraitUpsideDown (iPhone 11 его не поддерживает) считается неопределённым
-        return wm.splitLandscape;
+        // На iPhone 11 с неисправным гироскопом UIDeviceOrientation скачет (1/5/2/3): решает датчик менеджера (акселерометр с гистерезисом)
+        return UIInterfaceOrientationIsLandscape(wm.sensorOrientation);
     }
     UIApplication *app = UIApplication.sharedApplication;
     SEL s = NSSelectorFromString(@"activeInterfaceOrientation");
@@ -665,9 +663,7 @@ static UIInterfaceOrientation PLLandscapeOrientation(void) {
     UIApplication *app = UIApplication.sharedApplication;
     if ([PLWindowManager shared].splitActive) { // сцены Split несут навязанную ориентацию: верим только устройству
         // Устройство LandscapeLeft («чёлка» слева) = интерфейс LandscapeRight; LandscapeRight («чёлка» справа) = интерфейс LandscapeLeft
-        UIDeviceOrientation dv = UIDevice.currentDevice.orientation;
-        if (dv == UIDeviceOrientationLandscapeLeft) return UIInterfaceOrientationLandscapeRight;
-        if (dv == UIDeviceOrientationLandscapeRight) return UIInterfaceOrientationLandscapeLeft;
+        if (UIInterfaceOrientationIsLandscape([PLWindowManager shared].sensorOrientation)) return [PLWindowManager shared].sensorOrientation;
     }
     SEL s = NSSelectorFromString(@"activeInterfaceOrientation");
     if ([app respondsToSelector:s]) {
@@ -1555,6 +1551,8 @@ static UIInterfaceOrientation PLLandscapeOrientation(void) {
 - (void)setupWindowManager {
     PLWindowManager *wm = [PLWindowManager shared];
     wm.windowScene = self.window.windowScene;
+    // Датчик менеджера сменил ориентацию: тот же путь, что и по уведомлению UIDevice
+    wm.onSensorOrientationChange = ^{ [[PLController shared] orientationChanged]; };
     wm.effectProvider = ^UIVisualEffect *{ return PLGlassEffect(); };
     wm.shapeStyler = ^(UIVisualEffectView *v, CGFloat r) { PLStyle(v, r); };
 }
