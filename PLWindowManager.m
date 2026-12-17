@@ -250,15 +250,23 @@ static UIImageView *PLIconView(NSString *bid) {
 // Закрытые методы менеджера, которые нужны контроллеру и жестам
 @class PLSceneSlot;
 @interface PLWindowManager () <UIGestureRecognizerDelegate>
-- (void)focusSlot:(PLSceneSlot *)s {
-    // Только запоминаем окно в фокусе. Вызовы activate:/activateWithTransitionContext: на FBScene и передача сцены в
-    // SBKeyboardFocusCoordinator (там нужен FBSSceneIdentityToken, а не FBScene) роняли SpringBoard в Safe Mode, поэтому убраны совсем
-    static CFTimeInterval lastTime; CFTimeInterval now = CACurrentMediaTime();
-    if (_focusedSlot == s && now - lastTime < 0.4) return; // hitTest вызывается на каждое касание
-    lastTime = now;
-    BOOL changed = _focusedSlot != s;
-    _focusedSlot = s;
-    if (changed) PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
+- (void)focusSlot:(PLSceneSlot *)slot;
+- (void)rootViewController:(UIViewController *)vc willTransitionToSize:(CGSize)size coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator;
+@end
+
+@implementation PLWMRootViewController
+- (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; _barStyle = UIStatusBarStyleDarkContent; }
+// Нативный автоповорот: UIKit сам плавно разворачивает окно, а менеджер перестраивает раскладку внутри анимации
+- (BOOL)shouldAutorotate { return YES; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAllButUpsideDown; }
+// Системные часы, индикаторы и Home Bar остаются поверх окон Split View
+- (BOOL)prefersStatusBarHidden { return [PLWindowManager shared].splitLandscape; } // портрет: виден, альбом: скрыт
+- (UIStatusBarAnimation)preferredStatusBarUpdateAnimation { return UIStatusBarAnimationFade; }
+- (UIStatusBarStyle)preferredStatusBarStyle { return _barStyle; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return NO; }
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [[PLWindowManager shared] rootViewController:self willTransitionToSize:size coordinator:coordinator];
 }
 @end
 
@@ -679,38 +687,14 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Передача фокуса ввода сцене нажатого окна. На iOS 18 одного UIScenePresenter мало: SpringBoard должен считать сцену
 // активной. Вызываем только методы с известной сигнатурой, а все доступные селекторы фокуса пишем в лог
 - (void)focusSlot:(PLSceneSlot *)s {
-    static BOOL logged;
-    if (!logged && s.scene) {
-        logged = YES;
-        PLLogSelectors(s.scene, @"FBScene");
-        PLLogSelectors(s.presenter, @"UIScenePresenter");
-        Class wsCls = objc_getClass("SBMainWorkspace");
-        PLLogSelectors(wsCls, @"SBMainWorkspace(class)");
-        id ws = [wsCls respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(wsCls, @selector(sharedInstance)) : nil;
-        PLLogSelectors(ws, @"SBMainWorkspace");
-        PLLogAllSelectors(PLGet(ws, @"keyboardFocusController"), @"keyboardFocusController");
-        Class fm = objc_getClass("FBSceneManager");
-        id mgr = [fm respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(fm, @selector(sharedInstance)) : nil;
-        PLLogSelectors(mgr, @"FBSceneManager");
-    }
-    // hitTest вызывается на каждое касание: повторный фокус того же окна чаще раза в 0.4 с не обрабатываем
+    // Только запоминаем окно в фокусе. Вызовы activate:/activateWithTransitionContext: на FBScene и передача сцены в
+    // SBKeyboardFocusCoordinator (там нужен FBSSceneIdentityToken, а не FBScene) роняли SpringBoard в Safe Mode, поэтому убраны совсем
     static CFTimeInterval lastTime; CFTimeInterval now = CACurrentMediaTime();
-    if (_focusedSlot == s && now - lastTime < 0.4) return;
+    if (_focusedSlot == s && now - lastTime < 0.4) return; // hitTest вызывается на каждое касание
     lastTime = now;
     BOOL changed = _focusedSlot != s;
     _focusedSlot = s;
-    PLDebugLog(@"tap focus %@ scene=%@ changed=%d", s.bid, PLSceneID(s.scene), changed);
-    for (NSString *n in @[@"activate", @"activate:", @"activateWithTransitionContext:", @"setActive:", @"requestFocus", @"requestKeyboardFocus", @"setFocused:", @"makeKeyboardFocus"]) {
-        PLInvokeSafe(s.scene, n, YES);
-        PLInvokeSafe(s.presenter, n, YES);
-    }
-    PLCall(s.presenter, @"activate");
-    // Реальный контроллер фокуса клавиатуры SpringBoard: передаём ему сцену нажатого окна (только методы с проверенной сигнатурой)
-    Class wsCls = objc_getClass("SBMainWorkspace");
-    id ws = [wsCls respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(wsCls, @selector(sharedInstance)) : nil;
-    id kfc = PLGet(ws, @"keyboardFocusController");
-    for (NSString *n in @[@"setFocusedScene:", @"setKeyboardFocusScene:", @"setKeyboardFocusedScene:", @"_setKeyboardFocusScene:", @"requestKeyboardFocusForScene:"]) PLInvokeWithObject(kfc, n, s.scene);
-    if (changed) { [self commitLayout]; [self pokeScene:s]; } // оба окна: foreground = YES, occluded = NO; владелец клавиатуры получает свой inset
+    if (changed) PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
 }
 
 // Клавиатура (системная или сторонняя) рисуется выше окна Split, а её высота уходит в нижний inset окна в фокусе
