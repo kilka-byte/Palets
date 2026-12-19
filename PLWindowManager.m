@@ -396,7 +396,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     CGPoint target = _floating.center;
     if (dropped) target = CGPointMake(CGRectGetMidX(self.bounds), _zone == PLDropZoneTop ? self.bounds.size.height * 0.25 : self.bounds.size.height * 0.75);
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+    // После сброса оверлей уходит за 0.12 с, чтобы не просвечивать поверх уже готового Split
+    [UIView animateWithDuration:dropped ? 0.12 : 0.28 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         typeof(self) s = weakSelf; if (!s) return;
         s->_floating.transform = CGAffineTransformMakeScale(dropped ? 0.7 : 0.8, dropped ? 0.7 : 0.8);
         s->_floating.center = target; s->_floating.alpha = 0;
@@ -621,8 +622,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     [self beginShieldOverSlot:fs]; // карточка до запуска: на старте второго приложения SpringBoard может красить первое чёрным
     PLLaunch(bid); // обычный запуск: процесс и рендер второго приложения стартуют гарантированно, а хук держит первое окно в foreground
     [self awaitSceneForSlot:ns epoch:_epoch tries:kPLSceneTries];
-    _splitWin.alpha = 0;
-    [UIView animateWithDuration:0.28 animations:^{ self->_splitWin.alpha = 1; }];
+    // Split непрозрачен с первого кадра (карточки-заглушки в обоих окнах): системный переход SpringBoard при PLLaunch идёт строго под ним
+    _splitWin.alpha = 1;
 }
 
 // Замена одного окна при уже открытом Split: лимит двух живых сцен соблюдается (сначала выгрузка, потом создание)
@@ -669,14 +670,19 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Передача фокуса ввода сцене нажатого окна. На iOS 18 одного UIScenePresenter мало: SpringBoard должен считать сцену
 // активной. Вызываем только методы с известной сигнатурой, а все доступные селекторы фокуса пишем в лог
 - (void)focusSlot:(PLSceneSlot *)s {
-    // Только запоминаем окно в фокусе. Вызовы activate:/activateWithTransitionContext: на FBScene и передача сцены в
-    // SBKeyboardFocusCoordinator (там нужен FBSSceneIdentityToken, а не FBScene) роняли SpringBoard в Safe Mode, поэтому убраны совсем
+    // hitTest вызывается на каждое касание: повторный фокус того же окна чаще раза в 0.4 с не обрабатываем
     static CFTimeInterval lastTime; CFTimeInterval now = CACurrentMediaTime();
-    if (_focusedSlot == s && now - lastTime < 0.4) return; // hitTest вызывается на каждое касание
+    if (_focusedSlot == s && now - lastTime < 0.4) return;
     lastTime = now;
     BOOL changed = _focusedSlot != s;
     _focusedSlot = s;
-    if (changed) PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
+    if (!changed) return;
+    PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
+    // Штатный запуск: SpringBoard делает приложение нажатого окна передним и отдаёт ему ввод (InputUI рисует клавиатуру
+    // только для переднего приложения). Хук FBScene при этом удерживает обе сцены в foreground, а окно Split закрывает системный переход.
+    // Только при смене окна и только если приложение ещё не переднее; приватных методов фокуса не вызываем
+    NSString *front = PLFrontBundleID();
+    if (![front isEqualToString:s.bid]) PLLaunch(s.bid);
 }
 
 - (void)keyboardChanged:(NSNotification *)n {
@@ -852,7 +858,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     if (_kbClip > 0 && _splitWin.bounds.size.width > _splitWin.bounds.size.height) { _kbClip = 0; } // повернули в альбом: обрезка не нужна
     CGSize wb = _splitWin.bounds.size;
     if (_kbClip > 0 && wb.width < wb.height) wb.height += _kbClip; // окно обрезано под клавиатуру: раскладка считается по полному экрану
-
+    UIView *root = _splitWin.rootViewController.view;
     // Окно разворачивает сам UIKit (на iOS 18.2 подтверждено логом: winBounds = 896×414). Единственный источник истины
     // это реальные bounds окна; никаких собственных поворотов, трансформаций и пересчёта осей
     _content.transform = CGAffineTransformIdentity;
@@ -1213,13 +1219,40 @@ static UIView *PLMakeZone(NSString *symbol) {
     _unlockGraceUntil = CACurrentMediaTime() + 1.2; // защитное окно для dismissSplitIfHome
     _splitWin.hidden = NO;
     [self startMotion];
-    // Разблокировка: окна на 0.3 с закрыты матовыми карточками, презентеры один раз пересоздаются
+    // Разблокировка: оба окна сразу закрыты матовыми карточками, но презентеры восстанавливаются по очереди (0 и 0.18 с):
+    // на 4 ГБ ОЗУ одновременный рендер двух тяжёлых сцен в один кадр приводил к jetsam и вылету YouTube
     NSArray<PLSceneSlot *> *slots = [_slots copy];
-    NSMutableArray<UIView *> *cards = [NSMutableArray array];
-    for (PLSceneSlot *s in slots) { [cards addObject:[self addShieldCardToSlot:s]]; [self recreatePresenterForSlot:s]; }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        for (UIView *c in cards) [UIView animateWithDuration:0.2 animations:^{ c.alpha = 0; } completion:^(BOOL f) { [c removeFromSuperview]; }];
-    });
+    NSUInteger ep = _epoch;
+    __weak typeof(self) weakSelf = self;
+    for (NSUInteger i = 0; i < slots.count; i++) {
+        PLSceneSlot *sl = slots[i];
+        UIView *card = [self addShieldCardToSlot:sl];
+        NSTimeInterval delay = i * 0.18;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            typeof(self) me = weakSelf;
+            if (me && me->_epoch == ep && [me->_slots containsObject:sl]) [me restoreSlotAfterUnlock:sl];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((delay + 0.30) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.2 animations:^{ card.alpha = 0; } completion:^(BOOL f) { [card removeFromSuperview]; }];
+        });
+    }
+}
+
+// Одно окно после сна: если система выгрузила приложение из памяти, Split не закрывается, а приложение мягко
+// перезапускается в тот же слот (заглушка с иконкой, затем обычное ожидание сцены); иначе пересоздаётся презентер
+- (void)restoreSlotAfterUnlock:(PLSceneSlot *)s {
+    id scene = PLSceneForBundleID(s.bid);
+    if (scene) { s.scene = scene; [self recreatePresenterForSlot:s]; return; }
+    PLDebugLog(@"unlock: сцена %@ выгружена, перезапуск", s.bid);
+    id old = s.scene;
+    if (old) { NSString *sid = PLSceneID(old); if (sid) [_managed removeObjectForKey:sid]; }
+    PLDestroyPresenter(s.presenter);
+    [s.presView removeFromSuperview];
+    s.presenter = nil; s.presView = nil; s.scene = nil;
+    if (!s.placeholder) [self showPlaceholderInSlot:s];
+    s.placeholder.alpha = 1;
+    PLLaunch(s.bid);
+    [self awaitSceneForSlot:s epoch:_epoch tries:kPLSceneTries];
 }
 
 // На рабочем столе нет переднего приложения; при разблокировке SpringBoard может на миг показать его заново
