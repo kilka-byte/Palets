@@ -40,7 +40,7 @@ void PLDebugLog(NSString *format, ...) {
 
 #pragma mark - Константы
 
-#define PL_SPLIT_LEVEL   (UIWindowLevelNormal + 1)    // выше полноэкранных приложений; окна клавиатуры на время Split поднимаются ещё на +1 (liftKeyboardWindows)
+#define PL_SPLIT_LEVEL   (UIWindowLevelNormal + 1)    // выше полноэкранных приложений; уровень не меняется во время показа клавиатуры
 #define PL_OVERLAY_LEVEL (UIWindowLevelNormal + 101)  // выше панели: иконка видна над всем
 
 static const CGFloat kPLGap          = 8;     // тёмный зазор между окнами
@@ -153,26 +153,6 @@ static void PLLaunchEx(NSString *bid, BOOL suspended) {
 }
 static void PLLaunch(NSString *bid) { PLLaunchEx(bid, NO); }
 
-// Целое свойство приватного объекта (statusBarStyle и т.п.)
-static NSInteger PLInt(id target, NSString *name, NSInteger def) {
-    SEL sel = NSSelectorFromString(name);
-    return [target respondsToSelector:sel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(target, sel) : def;
-}
-
-// Полный список селекторов объекта (до 80), для контроллеров, чьи имена заранее неизвестны
-static void PLLogAllSelectors(id obj, NSString *label) {
-    if (!obj) { PLDebugLog(@"selectors[%@]: объекта нет", label); return; }
-    Class c = object_getClass(obj);
-    NSMutableArray *names = [NSMutableArray array];
-    for (Class k = c; k && k != NSObject.class; k = class_getSuperclass(k)) {
-        unsigned n = 0; Method *list = class_copyMethodList(k, &n);
-        for (unsigned i = 0; i < n; i++) [names addObject:NSStringFromSelector(method_getName(list[i]))];
-        free(list);
-    }
-    PLDebugLog(@"selectors[%@ %@] (%lu): %@", label, NSStringFromClass(c), (unsigned long)names.count,
-               [[names subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)80, names.count))] componentsJoinedByString:@", "]);
-}
-
 
 // Возвращает передней сцене foreground после отмены перетаскивания: композитинг не должен остаться чёрным
 static void PLNudgeScene(id scene) {
@@ -221,11 +201,13 @@ static PLSplitFrames PLSplitLayout(CGSize b, UIEdgeInsets s, CGFloat ratio, BOOL
         f.top = CGRectMake(0, 0, b.width, s.top + usable * ratio);
         f.gap = CGRectMake(0, CGRectGetMaxY(f.top), b.width, kPLGap);
         f.bottom = CGRectMake(0, CGRectGetMaxY(f.gap), b.width, b.height - CGRectGetMaxY(f.gap));
-    } else { // вырез «чёлки» по бокам: левое окно получает inset слева, правое справа
+    } else {
+        // Сцена получает Portrait и боковые safeArea не применяет, поэтому контейнеры сами начинаются после выреза:
+        // левое окно смещено на s.left («чёлка» слева), правое короче на s.right («чёлка» справа). Под вырезом чёрный фон окна Split
         CGFloat usable = MAX(1, b.width - s.left - s.right - kPLGap);
-        f.top = CGRectMake(0, 0, s.left + usable * ratio, b.height);
+        f.top = CGRectMake(s.left, 0, usable * ratio, b.height);
         f.gap = CGRectMake(CGRectGetMaxX(f.top), 0, kPLGap, b.height);
-        f.bottom = CGRectMake(CGRectGetMaxX(f.gap), 0, b.width - CGRectGetMaxX(f.gap), b.height);
+        f.bottom = CGRectMake(CGRectGetMaxX(f.gap), 0, b.width - s.right - CGRectGetMaxX(f.gap), b.height);
     }
     return f;
 }
@@ -255,7 +237,7 @@ static UIImageView *PLIconView(NSString *bid) {
 @end
 
 @implementation PLWMRootViewController
-- (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; _barStyle = UIStatusBarStyleDarkContent; }
+- (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; _barStyle = UIStatusBarStyleLightContent; }
 // Нативный автоповорот: UIKit сам плавно разворачивает окно, а менеджер перестраивает раскладку внутри анимации
 - (BOOL)shouldAutorotate { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAllButUpsideDown; }
@@ -492,7 +474,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *_focusedSlot;       // окно, в которое тапнули последним (владелец клавиатуры)
     CGFloat _kbHeight;
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
-    NSMapTable<UIWindow *, NSNumber *> *_kbWindowLevels; // исходные уровни окон клавиатуры, поднятых над Split
     CFTimeInterval _unlockGraceUntil; // после разблокировки Split не закрывается: PLFrontBundleID() на миг возвращает nil
     NSUInteger _unlockSeq;           // уникальные идентификаторы презентеров, пересозданных при разблокировке
     // Датчик ориентации: живёт только пока открыт Split и не заблокирован экран
@@ -697,60 +678,13 @@ static UIView *PLMakeZone(NSString *symbol) {
     if (changed) PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
 }
 
-// Клавиатура (системная или сторонняя) рисуется выше окна Split, а её высота уходит в нижний inset окна в фокусе
-// Все системные окна клавиатуры (штатная, сторонняя, UITextEffectsWindow) поднимаются строго выше окна Split.
-// Исходные уровни запоминаются и возвращаются при закрытии Split
-// Диагностика окон клавиатуры: сцены, классы и уровни окон, контроллер InputUI. Только чтение, один раз за сессию
-- (void)logKeyboardDiagnosticsOnce {
-    static BOOL done; if (done) return; done = YES;
-    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
-        if (![sc isKindOfClass:UIWindowScene.class]) continue;
-        UIWindowScene *ws = (UIWindowScene *)sc;
-        NSMutableArray *rows = [NSMutableArray array];
-        for (UIWindow *w in ws.windows) [rows addObject:[NSString stringWithFormat:@"%@@%.1f%@", NSStringFromClass(w.class), w.windowLevel, w.hidden ? @"(h)" : @""]];
-        PLDebugLog(@"kbdiag scene=%@ role=%@ windows=%@", ws.session.persistentIdentifier, ws.session.role, [rows componentsJoinedByString:@", "]);
-    }
-    for (UIWindow *w in UIApplication.sharedApplication.windows) PLDebugLog(@"kbdiag app window %@ level=%.1f key=%d", NSStringFromClass(w.class), w.windowLevel, w.isKeyWindow);
-    Class wsCls = objc_getClass("SBMainWorkspace");
-    id wsp = [wsCls respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(wsCls, @selector(sharedInstance)) : nil;
-    id kfc = PLGet(wsp, @"keyboardFocusController");
-    id inputUI = PLGet(kfc, @"inputUISceneController");
-    PLDebugLog(@"kbdiag presentingKeyboardProcessIdentifier=%@", PLGet(kfc, @"presentingKeyboardProcessIdentifier"));
-    PLLogAllSelectors(inputUI, @"inputUISceneController");
-}
-
-// Системные окна клавиатуры любых сцен приложения поднимаются над Split на время показа и возвращаются при скрытии.
-// Окно процесса InputUI, если SpringBoard его не держит, здесь не найдётся; точные данные даст kbdiag в логе
-- (void)liftKeyboardWindowsRaise:(BOOL)raise {
-    if (!_splitWin) return;
-    if (!raise) { [self restoreKeyboardWindows]; return; }
-    if (!_kbWindowLevels) _kbWindowLevels = [NSMapTable weakToStrongObjectsMapTable];
-    NSMutableArray<UIWindow *> *all = [NSMutableArray array];
-    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
-        if ([sc isKindOfClass:UIWindowScene.class]) [all addObjectsFromArray:((UIWindowScene *)sc).windows];
-    for (UIWindow *w in UIApplication.sharedApplication.windows) if (![all containsObject:w]) [all addObject:w];
-    for (UIWindow *w in all) {
-        NSString *cn = NSStringFromClass(w.class);
-        if (![cn isEqualToString:@"UIRemoteKeyboardWindow"] && ![cn isEqualToString:@"UITextEffectsWindow"] && ![cn containsString:@"Keyboard"]) continue;
-        if (![_kbWindowLevels objectForKey:w]) [_kbWindowLevels setObject:@(w.windowLevel) forKey:w];
-        UIWindowLevel want = _splitWin.windowLevel + 1;
-        if (w.windowLevel < want) { PLDebugLog(@"keyboard window %@ level %.1f -> %.1f", cn, w.windowLevel, want); w.windowLevel = want; }
-    }
-}
-- (void)restoreKeyboardWindows {
-    for (UIWindow *w in _kbWindowLevels.keyEnumerator.allObjects) w.windowLevel = [[_kbWindowLevels objectForKey:w] doubleValue];
-    [_kbWindowLevels removeAllObjects];
-}
-
 - (void)keyboardChanged:(NSNotification *)n {
     CGRect end = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     PLDebugLog(@"keyboard frame=%@ focused=%@", NSStringFromCGRect(end), _focusedSlot.bid);
     BOOL visible = CGRectIntersectsRect(end, UIScreen.mainScreen.bounds) && end.size.height > 0;
     CGFloat h = visible ? end.size.height : 0;
-    // Уровень окна Split не меняется и нижний inset не подменяется: иначе нижнее приложение сжимается и заливается блюром.
-    // Для диагностики один раз пишем в лог, какие окна и сцены видит SpringBoard (окно клавиатуры из InputUI)
-    if (h > 0) [self logKeyboardDiagnosticsOnce];
-    [self liftKeyboardWindowsRaise:h > 0];
+    // Только безопасное чтение рамки клавиатуры: никаких обращений к окнам InputUI, их уровням и контроллерам SpringBoard
+    // (это роняло SpringBoard в Safe Mode). Уровень окна Split и inset сцен не меняются
     _kbHeight = h;
 }
 
@@ -1051,7 +985,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 - (UIEdgeInsets)insetsForIndex:(NSUInteger)i {
     UIEdgeInsets e;
     if (!_landscape) e = i == 0 ? UIEdgeInsetsMake(_ins.top, 0, 0, 0) : UIEdgeInsetsMake(0, 0, _ins.bottom, 0);
-    else e = i == 0 ? UIEdgeInsetsMake(0, _ins.left, _ins.bottom, 0) : UIEdgeInsetsMake(0, 0, _ins.bottom, _ins.right);
+    else e = UIEdgeInsetsMake(0, 0, _ins.bottom, 0); // боковые отступы уже учтены положением контейнеров
     return e; // высота клавиатуры сюда не добавляется: она ломала вёрстку нижнего окна
 }
 
@@ -1073,11 +1007,10 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Стиль статус-бара по верхнему окну: приложение само сообщает, нужен ли светлый текст (тёмный фон)
 - (void)refreshStatusBarStyle {
     if (_slots.count != 2 || !_splitWin) return;
-    id cs = PLGet(_slots[0].scene, @"clientSettings");
-    NSInteger style = PLInt(cs, @"statusBarStyle", 0);
-    UIStatusBarStyle bar = style == UIStatusBarStyleLightContent ? UIStatusBarStyleLightContent : UIStatusBarStyleDarkContent;
+    // Зона выреза iPhone 11 всегда чёрная (фон окна Split), поэтому в портрете часы и индикаторы всегда белые.
+    // Стиль приложения (clientSettings.statusBarStyle) не учитывается: DarkContent давал чёрное на чёрном. В альбоме статус-бар скрыт
     PLWMRootViewController *vc = (PLWMRootViewController *)_splitWin.rootViewController;
-    if (vc.barStyle != bar) { vc.barStyle = bar; [vc setNeedsStatusBarAppearanceUpdate]; PLDebugLog(@"statusBar top=%@ clientStyle=%ld -> %ld", _slots[0].bid, (long)style, (long)bar); }
+    if (vc.barStyle != UIStatusBarStyleLightContent) { vc.barStyle = UIStatusBarStyleLightContent; [vc setNeedsStatusBarAppearanceUpdate]; }
 }
 
 // Внешние края окон плоские (у статус-бара и Home Bar нет чёрных углов), скруглён только край у разделителя
@@ -1390,7 +1323,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     [_shield removeFromSuperview]; _shield = nil; _shieldSlot = nil; _lockHidden = NO;
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillChangeFrameNotification object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardDidShowNotification object:nil];
-    [self restoreKeyboardWindows];
     [self stopMotion];
     for (PLSceneSlot *sl in _slots) { [sl.blur removeFromSuperview]; sl.blur = nil; }
     _focusedSlot = nil; _kbHeight = 0; _shrinkIdx = -1;
