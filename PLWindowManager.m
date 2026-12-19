@@ -475,6 +475,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *_focusedSlot;       // окно, в которое тапнули последним (владелец клавиатуры)
     CGFloat _kbHeight;
     CGFloat _kbClip;                 // на сколько снизу обрезано окно Split, чтобы открыть клавиатуру InputUI
+    CFTimeInterval _kbLaunchUntil;   // пауза между принудительными активациями приложения под клавиатуру
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
     CFTimeInterval _unlockGraceUntil; // после разблокировки Split не закрывается: PLFrontBundleID() на миг возвращает nil
     NSUInteger _unlockSeq;           // уникальные идентификаторы презентеров, пересозданных при разблокировке
@@ -692,6 +693,21 @@ static UIView *PLMakeZone(NSString *symbol) {
     BOOL visible = CGRectIntersectsRect(end, UIScreen.mainScreen.bounds) && end.size.height > 0;
     CGFloat h = visible ? end.size.height : 0;
     _kbHeight = h;
+    // Касания уходят приложениям мимо UIKit, поэтому hitTest/focusSlot: не вызываются. Сама клавиатура появляется ровно после тапа в поле ввода,
+    // и это единственный доступный сигнал. InputUI рисует клавиатуру только для переднего приложения SpringBoard: если передним сейчас
+    // не то окно, в поле которого тапнули, передним делается приложение второго окна. Эвристика: узнать, какое поле нажато, нельзя;
+    // повтор не чаще раза в 2 с, только для полной клавиатуры (панель подсказок 75 pt игнорируется), хук FBScene держит обе сцены в foreground
+    if (h > 200 && _splitWin && _slots.count == 2 && !_lockHidden && !_closing && CACurrentMediaTime() > _kbLaunchUntil) {
+        NSString *front = PLFrontBundleID();
+        PLSceneSlot *candidate = nil;
+        for (PLSceneSlot *sl in _slots) if (sl.scene && ![sl.bid isEqualToString:front]) candidate = sl;
+        if (candidate && front) {
+            _kbLaunchUntil = CACurrentMediaTime() + 2.0;
+            _focusedSlot = candidate;
+            PLDebugLog(@"keyboard: передним был %@, активируем %@", front, candidate.bid);
+            PLLaunch(candidate.bid);
+        }
+    }
     // Клавиатура рисуется окном InputUI под окном Split. Уровень окна не трогаем (-1 уводил Split под приложения), сцены не перестраиваем
     // (sceneSize, sceneInsets и pokeScene: не вызываются, иначе нижнее приложение сжимается и заливается блюром).
     // Вместо этого окно Split обрезается снизу: приложения остаются живыми и полноразмерными, а освободившиеся h pt экрана показывают клавиатуру
@@ -858,7 +874,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     if (_kbClip > 0 && _splitWin.bounds.size.width > _splitWin.bounds.size.height) { _kbClip = 0; } // повернули в альбом: обрезка не нужна
     CGSize wb = _splitWin.bounds.size;
     if (_kbClip > 0 && wb.width < wb.height) wb.height += _kbClip; // окно обрезано под клавиатуру: раскладка считается по полному экрану
-
     // Окно разворачивает сам UIKit (на iOS 18.2 подтверждено логом: winBounds = 896×414). Единственный источник истины
     // это реальные bounds окна; никаких собственных поворотов, трансформаций и пересчёта осей
     _content.transform = CGAffineTransformIdentity;
@@ -1251,8 +1266,15 @@ static UIView *PLMakeZone(NSString *symbol) {
     s.presenter = nil; s.presView = nil; s.scene = nil;
     if (!s.placeholder) [self showPlaceholderInSlot:s];
     s.placeholder.alpha = 1;
-    PLLaunch(s.bid);
-    [self awaitSceneForSlot:s epoch:_epoch tries:kPLSceneTries];
+    // Пауза 0.4 с: экран блокировки ещё стабилизируется, и запуск тяжёлого приложения на пике пробуждения jetsam убивает на 4 ГБ ОЗУ
+    NSUInteger ep = _epoch;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) me = weakSelf;
+        if (!me || me->_epoch != ep || ![me->_slots containsObject:s]) return;
+        PLLaunch(s.bid);
+        [me awaitSceneForSlot:s epoch:ep tries:kPLSceneTries];
+    });
 }
 
 // На рабочем столе нет переднего приложения; при разблокировке SpringBoard может на миг показать его заново
