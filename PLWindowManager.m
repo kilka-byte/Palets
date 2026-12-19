@@ -858,7 +858,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     if (_kbClip > 0 && _splitWin.bounds.size.width > _splitWin.bounds.size.height) { _kbClip = 0; } // повернули в альбом: обрезка не нужна
     CGSize wb = _splitWin.bounds.size;
     if (_kbClip > 0 && wb.width < wb.height) wb.height += _kbClip; // окно обрезано под клавиатуру: раскладка считается по полному экрану
-    UIView *root = _splitWin.rootViewController.view;
+
     // Окно разворачивает сам UIKit (на iOS 18.2 подтверждено логом: winBounds = 896×414). Единственный источник истины
     // это реальные bounds окна; никаких собственных поворотов, трансформаций и пересчёта осей
     _content.transform = CGAffineTransformIdentity;
