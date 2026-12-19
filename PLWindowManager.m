@@ -473,6 +473,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     BOOL _landscape;                 // окно Split сейчас альбомное (по реальным bounds)
     PLSceneSlot *_focusedSlot;       // окно, в которое тапнули последним (владелец клавиатуры)
     CGFloat _kbHeight;
+    CGFloat _kbClip;                 // на сколько снизу обрезано окно Split, чтобы открыть клавиатуру InputUI
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
     CFTimeInterval _unlockGraceUntil; // после разблокировки Split не закрывается: PLFrontBundleID() на миг возвращает nil
     NSUInteger _unlockSeq;           // уникальные идентификаторы презентеров, пересозданных при разблокировке
@@ -681,11 +682,25 @@ static UIView *PLMakeZone(NSString *symbol) {
 - (void)keyboardChanged:(NSNotification *)n {
     CGRect end = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     PLDebugLog(@"keyboard frame=%@ focused=%@", NSStringFromCGRect(end), _focusedSlot.bid);
+    CGSize screen = UIScreen.mainScreen.bounds.size;
     BOOL visible = CGRectIntersectsRect(end, UIScreen.mainScreen.bounds) && end.size.height > 0;
     CGFloat h = visible ? end.size.height : 0;
-    // Только безопасное чтение рамки клавиатуры: никаких обращений к окнам InputUI, их уровням и контроллерам SpringBoard
-    // (это роняло SpringBoard в Safe Mode). Уровень окна Split и inset сцен не меняются
     _kbHeight = h;
+    // Клавиатура рисуется окном InputUI под окном Split. Уровень окна не трогаем (-1 уводил Split под приложения), сцены не перестраиваем
+    // (sceneSize, sceneInsets и pokeScene: не вызываются, иначе нижнее приложение сжимается и заливается блюром).
+    // Вместо этого окно Split обрезается снизу: приложения остаются живыми и полноразмерными, а освободившиеся h pt экрана показывают клавиатуру
+    if (!_splitWin || _landscape) return; // в альбоме геометрия клавиатуры другая: не трогаем
+    CGFloat clip = MIN(h, screen.height * 0.6);
+    if (fabs(clip - _kbClip) < 0.5) return;
+    _kbClip = clip;
+    NSTimeInterval dur = [n.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if (dur <= 0 || dur > 1) dur = 0.25;
+    _splitWin.clipsToBounds = YES;
+    UIWindow *w = _splitWin;
+    CGRect target = CGRectMake(0, 0, screen.width, screen.height - clip);
+    [UIView animateWithDuration:dur delay:0 options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        w.frame = target;
+    } completion:nil];
 }
 
 // Пока сцена нового приложения не создана, слот показывает его иконку
@@ -741,6 +756,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     _epoch++;
     _splitWin = [self makeWindowWithLevel:PL_SPLIT_LEVEL];
     _splitWin.backgroundColor = UIColor.blackColor; // тёмный зазор между окнами и фон под ними
+    _splitWin.clipsToBounds = YES;
     _splitWin.hidden = NO;
     [_splitWin layoutIfNeeded];
     _safe = _splitWin.safeAreaInsets;
@@ -833,12 +849,14 @@ static UIView *PLMakeZone(NSString *symbol) {
 // всё делает UIKit; если SpringBoard оставил окно портретным, разворачиваем _content сами
 - (void)refreshMetrics {
     if (!_splitWin || !_content) return;
+    if (_kbClip > 0 && _splitWin.bounds.size.width > _splitWin.bounds.size.height) { _kbClip = 0; } // повернули в альбом: обрезка не нужна
     CGSize wb = _splitWin.bounds.size;
+    if (_kbClip > 0 && wb.width < wb.height) wb.height += _kbClip; // окно обрезано под клавиатуру: раскладка считается по полному экрану
     UIView *root = _splitWin.rootViewController.view;
     // Окно разворачивает сам UIKit (на iOS 18.2 подтверждено логом: winBounds = 896×414). Единственный источник истины
     // это реальные bounds окна; никаких собственных поворотов, трансформаций и пересчёта осей
     _content.transform = CGAffineTransformIdentity;
-    _content.frame = root.bounds;
+    _content.frame = CGRectMake(0, 0, wb.width, wb.height); // всегда полный размер, окно лишь обрезает его снизу
     _landscape = wb.width > wb.height;
     _logical = wb;
     if (_landscape) {
@@ -1325,7 +1343,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardDidShowNotification object:nil];
     [self stopMotion];
     for (PLSceneSlot *sl in _slots) { [sl.blur removeFromSuperview]; sl.blur = nil; }
-    _focusedSlot = nil; _kbHeight = 0; _shrinkIdx = -1;
+    _focusedSlot = nil; _kbHeight = 0; _kbClip = 0; _shrinkIdx = -1;
     UIWindow *w = _splitWin;
     NSArray<PLSceneSlot *> *left = [_slots copy];
     _splitWin = nil; _divider = nil; _cap = nil; _content = nil; _slots = nil; _swapping = NO; _closing = NO;
