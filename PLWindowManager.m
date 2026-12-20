@@ -244,7 +244,7 @@ static UIImageView *PLIconView(NSString *bid) {
 // Системные часы, индикаторы и Home Bar остаются поверх окон Split View
 - (BOOL)prefersStatusBarHidden { return [PLWindowManager shared].splitLandscape; } // портрет: виден, альбом: скрыт
 - (UIStatusBarAnimation)preferredStatusBarUpdateAnimation { return UIStatusBarAnimationFade; }
-- (UIStatusBarStyle)preferredStatusBarStyle { return _barStyle; }
+- (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; } // вырез всегда чёрный: часы белые
 - (BOOL)prefersHomeIndicatorAutoHidden { return NO; }
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
@@ -475,7 +475,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *_focusedSlot;       // окно, в которое тапнули последним (владелец клавиатуры)
     CGFloat _kbHeight;
     CGFloat _kbClip;                 // на сколько снизу обрезано окно Split, чтобы открыть клавиатуру InputUI
-    CFTimeInterval _kbLaunchUntil;   // пауза между принудительными активациями приложения под клавиатуру
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
     CFTimeInterval _unlockGraceUntil; // после разблокировки Split не закрывается: PLFrontBundleID() на миг возвращает nil
     NSUInteger _unlockSeq;           // уникальные идентификаторы презентеров, пересозданных при разблокировке
@@ -621,10 +620,25 @@ static UIView *PLMakeZone(NSString *symbol) {
     // Передняя сцена регистрируется ДО запуска: хук FBScene не даст SpringBoard перевести её в фон
     [self commitLayout];
     [self beginShieldOverSlot:fs]; // карточка до запуска: на старте второго приложения SpringBoard может красить первое чёрным
+    // Split непрозрачен с первого кадра: чёрный фон окна закрывает экран ДО PLLaunch, и системный переход SpringBoard идёт строго под ним
+    _splitWin.alpha = 1; _splitWin.hidden = NO; _splitWin.backgroundColor = UIColor.blackColor;
+    // Начальное состояние анимации: первое окно на весь экран, второе чуть меньше, прозрачно и смещено к зоне сброса, разделителя нет
+    CGRect fsFinal = fs.container.frame, nsFinal = ns.container.frame;
+    BOOL nsOnTop = zone == PLDropZoneTop;
+    fs.container.frame = _content.bounds;
+    ns.container.alpha = 0;
+    ns.container.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.92, 0.92), CGAffineTransformMakeTranslation(0, nsOnTop ? -80 : 80));
+    _divider.alpha = 0;
     PLLaunch(bid); // обычный запуск: процесс и рендер второго приложения стартуют гарантированно, а хук держит первое окно в foreground
     [self awaitSceneForSlot:ns epoch:_epoch tries:kPLSceneTries];
-    // Split непрозрачен с первого кадра (карточки-заглушки в обоих окнах): системный переход SpringBoard при PLLaunch идёт строго под ним
-    _splitWin.alpha = 1;
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.38 delay:0 usingSpringWithDamping:0.84 initialSpringVelocity:0 options:0 animations:^{
+        fs.container.frame = fsFinal;       // первое окно сжимается из полного экрана в свою половину
+        ns.container.transform = CGAffineTransformIdentity;
+        ns.container.frame = nsFinal;       // второе выезжает со стороны зоны сброса
+        ns.container.alpha = 1;
+        [weakSelf setDividerAlpha:1];
+    } completion:nil];
 }
 
 // Замена одного окна при уже открытом Split: лимит двух живых сцен соблюдается (сначала выгрузка, потом создание)
@@ -671,19 +685,13 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Передача фокуса ввода сцене нажатого окна. На iOS 18 одного UIScenePresenter мало: SpringBoard должен считать сцену
 // активной. Вызываем только методы с известной сигнатурой, а все доступные селекторы фокуса пишем в лог
 - (void)focusSlot:(PLSceneSlot *)s {
-    // hitTest вызывается на каждое касание: повторный фокус того же окна чаще раза в 0.4 с не обрабатываем
+    // Только запоминаем окно в фокусе. Запуск и переключение приложений отсюда убраны: они меняли передний план и закрывали Split
     static CFTimeInterval lastTime; CFTimeInterval now = CACurrentMediaTime();
-    if (_focusedSlot == s && now - lastTime < 0.4) return;
+    if (_focusedSlot == s && now - lastTime < 0.4) return; // hitTest вызывается на каждое касание
     lastTime = now;
-    BOOL changed = _focusedSlot != s;
+    if (_focusedSlot == s) return;
     _focusedSlot = s;
-    if (!changed) return;
     PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
-    // Штатный запуск: SpringBoard делает приложение нажатого окна передним и отдаёт ему ввод (InputUI рисует клавиатуру
-    // только для переднего приложения). Хук FBScene при этом удерживает обе сцены в foreground, а окно Split закрывает системный переход.
-    // Только при смене окна и только если приложение ещё не переднее; приватных методов фокуса не вызываем
-    NSString *front = PLFrontBundleID();
-    if (![front isEqualToString:s.bid]) PLLaunch(s.bid);
 }
 
 - (void)keyboardChanged:(NSNotification *)n {
@@ -693,21 +701,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     BOOL visible = CGRectIntersectsRect(end, UIScreen.mainScreen.bounds) && end.size.height > 0;
     CGFloat h = visible ? end.size.height : 0;
     _kbHeight = h;
-    // Касания уходят приложениям мимо UIKit, поэтому hitTest/focusSlot: не вызываются. Сама клавиатура появляется ровно после тапа в поле ввода,
-    // и это единственный доступный сигнал. InputUI рисует клавиатуру только для переднего приложения SpringBoard: если передним сейчас
-    // не то окно, в поле которого тапнули, передним делается приложение второго окна. Эвристика: узнать, какое поле нажато, нельзя;
-    // повтор не чаще раза в 2 с, только для полной клавиатуры (панель подсказок 75 pt игнорируется), хук FBScene держит обе сцены в foreground
-    if (h > 200 && _splitWin && _slots.count == 2 && !_lockHidden && !_closing && CACurrentMediaTime() > _kbLaunchUntil) {
-        NSString *front = PLFrontBundleID();
-        PLSceneSlot *candidate = nil;
-        for (PLSceneSlot *sl in _slots) if (sl.scene && ![sl.bid isEqualToString:front]) candidate = sl;
-        if (candidate && front) {
-            _kbLaunchUntil = CACurrentMediaTime() + 2.0;
-            _focusedSlot = candidate;
-            PLDebugLog(@"keyboard: передним был %@, активируем %@", front, candidate.bid);
-            PLLaunch(candidate.bid);
-        }
-    }
     // Клавиатура рисуется окном InputUI под окном Split. Уровень окна не трогаем (-1 уводил Split под приложения), сцены не перестраиваем
     // (sceneSize, sceneInsets и pokeScene: не вызываются, иначе нижнее приложение сжимается и заливается блюром).
     // Вместо этого окно Split обрезается снизу: приложения остаются живыми и полноразмерными, а освободившиеся h pt экрана показывают клавиатуру
@@ -780,6 +773,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     _splitWin.backgroundColor = UIColor.blackColor; // тёмный зазор между окнами и фон под ними
     _splitWin.clipsToBounds = YES;
     _splitWin.hidden = NO;
+    [_splitWin.rootViewController setNeedsStatusBarAppearanceUpdate];
     [_splitWin layoutIfNeeded];
     _safe = _splitWin.safeAreaInsets;
     _kbHeight = 0; _focusedSlot = nil;
@@ -893,6 +887,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     } else {
         _ori = UIInterfaceOrientationPortrait;
         _ins = _safe;
+        [_splitWin.rootViewController setNeedsStatusBarAppearanceUpdate]; // возврат в портрет: часы возвращаются, светлый стиль подтверждается
     }
     PLDebugLog(@"metrics ori=%ld winBounds=%@ landscape=%d ins=%@", (long)_ori, NSStringFromCGSize(wb), _landscape, NSStringFromUIEdgeInsets(_ins));
     // Часы и индикаторы прячутся в альбоме и возвращаются в портрете
@@ -1280,6 +1275,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 // На рабочем столе нет переднего приложения; при разблокировке SpringBoard может на миг показать его заново
 - (void)dismissSplitIfHome {
     if (!_splitWin || _lockHidden || PLFrontBundleID()) return;
+    if (_kbHeight > 0 || _kbClip > 0) return; // пока открыта клавиатура, Split не закрываем
     if (CACurrentMediaTime() < _unlockGraceUntil) return; // сразу после разблокировки передний план на миг пуст, Split не закрываем
     [self dismissSplitAnimated:NO];
 }
