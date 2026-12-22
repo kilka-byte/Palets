@@ -155,6 +155,20 @@ static void PLLaunch(NSString *bid) { PLLaunchEx(bid, NO); }
 
 
 // Возвращает передней сцене foreground после отмены перетаскивания: композитинг не должен остаться чёрным
+// Все окна SpringBoard, включая внутренние и скрытые (приватный класс-метод UIWindow). Пусто, если селектора нет
+static NSArray<UIWindow *> *PLAllWindows(void) {
+    SEL sel = NSSelectorFromString(@"allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+    if (![UIWindow respondsToSelector:sel]) return @[];
+    id all = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(UIWindow.class, sel, YES, NO);
+    return [all isKindOfClass:NSArray.class] ? all : @[];
+}
+
+// Окно по имени класса: SBMedusaHostedKeyboardWindow (клавиатура), SBStatusBarWindow (часы и индикаторы)
+static UIWindow *PLWindowOfClass(NSString *className) {
+    for (id w in PLAllWindows()) if ([w isKindOfClass:UIWindow.class] && [NSStringFromClass([w class]) isEqualToString:className]) return w;
+    return nil;
+}
+
 static void PLNudgeScene(id scene) {
     id m = [[scene settings] mutableCopy];
     if (!m) return;
@@ -165,7 +179,7 @@ static void PLNudgeScene(id scene) {
 }
 
 // Параметры сцены, которыми приложение узнаёт свой размер (FBSMutableSceneSettings / UIMutableApplicationSceneSettings)
-static void PLApplySettings(id m, CGRect frame, UIEdgeInsets insets, BOOL foreground, UIInterfaceOrientation ori) {
+static void PLApplySettings(id m, CGRect frame, UIEdgeInsets insets, BOOL foreground, UIInterfaceOrientation ori, BOOL keepStatusBar) {
     SEL sf = NSSelectorFromString(@"setFrame:");
     if ([m respondsToSelector:sf]) ((void (*)(id, SEL, CGRect))objc_msgSend)(m, sf, frame);
     SEL sg = NSSelectorFromString(@"setForeground:");
@@ -184,6 +198,13 @@ static void PLApplySettings(id m, CGRect frame, UIEdgeInsets insets, BOOL foregr
                           ori == UIInterfaceOrientationLandscapeRight ? @"setSafeAreaInsetsLandscapeRight:" : @"setSafeAreaInsetsPortrait:";
     SEL si = NSSelectorFromString(insetName);
     if ([m respondsToSelector:si]) ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(m, si, insets);
+    // Приложение не должно прятать часы и индикаторы SpringBoard в портретной раскладке Split (YouTube просит скрыть статус-бар)
+    if (keepStatusBar) {
+        SEL sh = NSSelectorFromString(@"setStatusBarHidden:");
+        if ([m respondsToSelector:sh]) ((void (*)(id, SEL, BOOL))objc_msgSend)(m, sh, NO);
+        SEL sf2 = NSSelectorFromString(@"setForcedStatusBarStyle:");
+        if ([m respondsToSelector:sf2]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(m, sf2, 1);
+    }
     SEL so = NSSelectorFromString(@"setInterfaceOrientation:");
     if ([m respondsToSelector:so]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(m, so, ori);
 }
@@ -396,8 +417,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     CGPoint target = _floating.center;
     if (dropped) target = CGPointMake(CGRectGetMidX(self.bounds), _zone == PLDropZoneTop ? self.bounds.size.height * 0.25 : self.bounds.size.height * 0.75);
     __weak typeof(self) weakSelf = self;
-    // После сброса оверлей уходит за 0.12 с, чтобы не просвечивать поверх уже готового Split
-    [UIView animateWithDuration:dropped ? 0.12 : 0.28 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+    // После сброса оверлей плавно (0.22 с) растворяется поверх уже готового Split
+    [UIView animateWithDuration:dropped ? 0.22 : 0.28 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         typeof(self) s = weakSelf; if (!s) return;
         s->_floating.transform = CGAffineTransformMakeScale(dropped ? 0.7 : 0.8, dropped ? 0.7 : 0.8);
         s->_floating.center = target; s->_floating.alpha = 0;
@@ -695,17 +716,20 @@ static UIView *PLMakeZone(NSString *symbol) {
 }
 
 // Один раз за сессию: все окна SpringBoard, включая внутренние и скрытые (уровень окна клавиатуры InputUI на iOS 18.2). Только чтение
+// Один раз за сессию: все окна SpringBoard с уровнями (только чтение)
 - (void)dumpAllWindowsOnce {
     static BOOL done; if (done) return; done = YES;
-    SEL sel = NSSelectorFromString(@"allWindowsIncludingInternalWindows:onlyVisibleWindows:");
-    if (![UIWindow respondsToSelector:sel]) { PLDebugLog(@"allWindows: селектор недоступен"); return; }
-    NSArray *all = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(UIWindow.class, sel, YES, NO);
-    if (![all isKindOfClass:NSArray.class]) return;
-    for (id w in all) {
-        if (![w isKindOfClass:UIWindow.class]) continue;
-        UIWindow *win = (UIWindow *)w;
+    for (UIWindow *win in PLAllWindows())
         PLDebugLog(@"allWindows %@ level=%.1f frame=%@ hidden=%d alpha=%.2f", NSStringFromClass(win.class), win.windowLevel, NSStringFromCGRect(win.frame), win.hidden, win.alpha);
-    }
+}
+
+// SBMedusaHostedKeyboardWindow (level 20, выше Split 0.5, ниже статус-бара 999) в состоянии hidden = 1 клавиатуру не рисует.
+// Только hidden/alpha: без makeKeyAndVisible и без приватных методов координатора. Скрытие возвращает исходное состояние
+- (void)setMedusaKeyboardWindowVisible:(BOOL)visible {
+    UIWindow *kb = PLWindowOfClass(@"SBMedusaHostedKeyboardWindow");
+    if (!kb) { if (visible) PLDebugLog(@"SBMedusaHostedKeyboardWindow не найдено"); return; }
+    if (visible) { kb.hidden = NO; kb.alpha = 1; PLDebugLog(@"keyboard window показано level=%.1f", kb.windowLevel); }
+    else kb.hidden = YES;
 }
 
 - (void)keyboardChanged:(NSNotification *)n {
@@ -716,6 +740,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     CGFloat h = visible ? end.size.height : 0;
     _kbHeight = h;
     if (h > 0) [self dumpAllWindowsOnce];
+    if (_splitWin) [self setMedusaKeyboardWindowVisible:h > 0];
     // Клавиатура рисуется окном InputUI под окном Split. Уровень окна не трогаем (-1 уводил Split под приложения), сцены не перестраиваем
     // (sceneSize, sceneInsets и pokeScene: не вызываются, иначе нижнее приложение сжимается и заливается блюром).
     // Вместо этого окно Split обрезается снизу: приложения остаются живыми и полноразмерными, а освободившиеся h pt экрана показывают клавиатуру
@@ -787,6 +812,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     _splitWin = [self makeWindowWithLevel:PL_SPLIT_LEVEL];
     _splitWin.backgroundColor = UIColor.blackColor; // тёмный зазор между окнами и фон под ними
     _splitWin.clipsToBounds = YES;
+    _splitWin.alpha = 0; // становится видимым в dropBundleID, когда в обоих контейнерах уже стоят щиты с иконками
     _splitWin.hidden = NO;
     [_splitWin.rootViewController setNeedsStatusBarAppearanceUpdate];
     [_splitWin layoutIfNeeded];
@@ -983,6 +1009,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Раскладка без анимации: вызывается и во время жеста
 - (void)applyLayout {
     if (!_splitWin || _slots.count != 2) return;
+    [self ensureStatusBarWindowVisible]; // портрет: часы не должны пропадать, когда сверху открыто приложение со скрытым статус-баром
     // Статус-бар: в портрете виден, в альбоме скрыт (setNeedsStatusBarAppearanceUpdate при смене состояния)
     static BOOL lastHidden; BOOL hiddenNow = _landscape;
     if (hiddenNow != lastHidden) { lastHidden = hiddenNow; UIViewController *rvc = _splitWin.rootViewController; [UIView animateWithDuration:0.25 animations:^{ [rvc setNeedsStatusBarAppearanceUpdate]; }]; }
@@ -1054,12 +1081,24 @@ static UIView *PLMakeZone(NSString *symbol) {
 }
 
 // Стиль статус-бара по верхнему окну: приложение само сообщает, нужен ли светлый текст (тёмный фон)
+// В портрете SBStatusBarWindow всегда видим: даже если верхнее приложение просит скрыть статус-бар. Троттлинг 0.5 с, чтобы не
+// перебирать все окна на каждом кадре жеста
+- (void)ensureStatusBarWindowVisible {
+    if (_landscape || !_splitWin) return;
+    static CFTimeInterval last; CFTimeInterval now = CACurrentMediaTime();
+    if (now - last < 0.5) return;
+    last = now;
+    UIWindow *sb = PLWindowOfClass(@"SBStatusBarWindow");
+    if (sb && (sb.hidden || sb.alpha < 1)) { sb.hidden = NO; sb.alpha = 1; PLDebugLog(@"statusBarWindow возвращён"); }
+}
+
 - (void)refreshStatusBarStyle {
     if (_slots.count != 2 || !_splitWin) return;
     // Зона выреза iPhone 11 всегда чёрная (фон окна Split), поэтому в портрете часы и индикаторы всегда белые.
     // Стиль приложения (clientSettings.statusBarStyle) не учитывается: DarkContent давал чёрное на чёрном. В альбоме статус-бар скрыт
     PLWMRootViewController *vc = (PLWMRootViewController *)_splitWin.rootViewController;
     if (vc.barStyle != UIStatusBarStyleLightContent) { vc.barStyle = UIStatusBarStyleLightContent; [vc setNeedsStatusBarAppearanceUpdate]; }
+    [self ensureStatusBarWindowVisible];
 }
 
 // Внешние края окон плоские (у статус-бара и Home Bar нет чёрных углов), скруглён только край у разделителя
@@ -1094,7 +1133,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         BOOL fg = ((BOOL (*)(id, SEL))objc_msgSend)(m, gf), oc = ((BOOL (*)(id, SEL))objc_msgSend)(m, go);
         if ((!fg || oc) && !_lockHidden) PLDebugLog(@"intercept %@ fg=%d occ=%d -> force fg=1 occ=0", s.bid, fg, oc);
     }
-    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width, s.sceneSize.height), s.sceneInsets, !_lockHidden, [self sceneOrientation]); // при блокировке foreground не форсируем
+    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width, s.sceneSize.height), s.sceneInsets, !_lockHidden, [self sceneOrientation], !_landscape); // при блокировке foreground не форсируем
     return YES;
 }
 
@@ -1107,7 +1146,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         id m = [[scene settings] mutableCopy];
         if (m) {
             CGSize full = _landscape ? _logical : UIScreen.mainScreen.bounds.size; // сцена возвращается в размер текущей ориентации
-            PLApplySettings(m, CGRectMake(0, 0, full.width, full.height), _ins, fg, [self realOrientation]);
+            PLApplySettings(m, CGRectMake(0, 0, full.width, full.height), _ins, fg, [self realOrientation], NO);
             [scene updateSettings:m withTransitionContext:nil completion:nil];
         }
     }
