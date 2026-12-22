@@ -154,6 +154,28 @@ static void PLLaunchEx(NSString *bid, BOOL suspended) {
 static void PLLaunch(NSString *bid) { PLLaunchEx(bid, NO); }
 
 
+// Сцена клавиатуры в FrontBoard (идентификатор с InputUI / TextInput / Keyboard). Идентификаторы всех сцен один раз пишутся в лог
+static id PLKeyboardScene(void) {
+    Class cls = objc_getClass("FBSceneManager");
+    id mgr = [cls respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedInstance)) : nil;
+    SEL each = NSSelectorFromString(@"enumerateScenesWithBlock:");
+    if (![mgr respondsToSelector:each]) return nil;
+    static BOOL logged;
+    NSMutableArray<NSString *> *ids = logged ? nil : [NSMutableArray array];
+    __block id found = nil;
+    void (^check)(id, BOOL *) = ^(id scene, BOOL *stop) {
+        NSString *sid = PLSceneID(scene);
+        if (!sid) return;
+        [ids addObject:sid];
+        NSString *l = sid.lowercaseString;
+        if (!found && ([l containsString:@"inputui"] || [l containsString:@"textinput"] || [l containsString:@"keyboard"])) found = scene;
+    };
+    ((void (*)(id, SEL, id))objc_msgSend)(mgr, each, check);
+    if (ids) { logged = YES; PLDebugLog(@"scenes: %@", [ids componentsJoinedByString:@", "]); }
+    return found;
+}
+
+// Возвращает передней сцене foreground после отмены перетаскивания: композитинг не должен остаться чёрным
 static void PLNudgeScene(id scene) {
     id m = [[scene settings] mutableCopy];
     if (!m) return;
@@ -208,10 +230,18 @@ static PLSplitFrames PLSplitLayout(CGSize b, UIEdgeInsets s, CGFloat ratio, BOOL
 
 // Иконка приложения 64×64 для заглушки слота и матовой карточки-щита
 static UIImageView *PLIconView(NSString *bid) {
-    UIImage *icon = nil;
-    if ([UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)])
-        icon = ((UIImage *(*)(id, SEL, id, int, CGFloat))objc_msgSend)(UIImage.class, @selector(_applicationIconImageForBundleIdentifier:format:scale:), bid, 2, UIScreen.mainScreen.scale);
+    // Иконка всегда в стандартном светлом стиле, независимо от тёмной темы iOS 18 и расписания оформления значков
+    UITraitCollection *light = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight];
+    __block UIImage *icon = nil;
+    if ([UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)]) {
+        [light performAsCurrentTraitCollection:^{
+            icon = ((UIImage *(*)(id, SEL, id, int, CGFloat))objc_msgSend)(UIImage.class, @selector(_applicationIconImageForBundleIdentifier:format:scale:), bid, 2, UIScreen.mainScreen.scale);
+        }];
+        UIImage *resolved = [icon.imageAsset imageWithTraitCollection:light];
+        if (resolved) icon = resolved; // динамическая картинка фиксируется в светлом варианте
+    }
     UIImageView *iv = [[UIImageView alloc] initWithImage:icon];
+    iv.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
     iv.bounds = CGRectMake(0, 0, 64, 64); iv.layer.cornerRadius = 14.4; iv.layer.cornerCurve = kCACornerCurveContinuous; iv.clipsToBounds = YES;
     iv.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
     return iv;
@@ -231,7 +261,7 @@ static UIImageView *PLIconView(NSString *bid) {
 @end
 
 @implementation PLWMRootViewController
-- (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; _barStyle = UIStatusBarStyleLightContent; }
+- (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; _barStyle = UIStatusBarStyleLightContent; self.modalPresentationCapturesStatusBarAppearance = YES; }
 // Нативный автоповорот: UIKit сам плавно разворачивает окно, а менеджер перестраивает раскладку внутри анимации
 - (BOOL)shouldAutorotate { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAllButUpsideDown; }
@@ -332,6 +362,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 
     // Иконка под пальцем: мягкая тень, shadowPath без offscreen-рендера
     _floating = [[UIImageView alloc] initWithImage:icon];
+    _floating.overrideUserInterfaceStyle = UIUserInterfaceStyleLight; // иконка под пальцем тоже без тёмного варианта
     _floating.bounds = CGRectMake(0, 0, sz, sz);
     _floating.backgroundColor = icon ? UIColor.clearColor : UIColor.systemGray4Color;
     _floating.layer.cornerRadius = sz * 0.225; _floating.layer.cornerCurve = kCACornerCurveContinuous;
@@ -469,6 +500,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     CGFloat _kbHeight;
     CGFloat _kbClip;                 // на сколько снизу обрезано окно Split, чтобы открыть клавиатуру InputUI
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
+    id _kbPresenter;                 // презентер сцены клавиатуры (InputUI), пока клавиатура на экране
+    UIView *_kbView;
     CFTimeInterval _unlockGraceUntil; // после разблокировки Split не закрывается: PLFrontBundleID() на миг возвращает nil
     NSUInteger _unlockSeq;           // уникальные идентификаторы презентеров, пересозданных при разблокировке
     // Датчик ориентации: живёт только пока открыт Split и не заблокирован экран
@@ -615,6 +648,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     [self beginShieldOverSlot:fs]; // карточка до запуска: на старте второго приложения SpringBoard может красить первое чёрным
     // Split непрозрачен с первого кадра: чёрный фон окна закрывает экран ДО PLLaunch, и системный переход SpringBoard идёт строго под ним
     _splitWin.alpha = 1; _splitWin.hidden = NO; _splitWin.backgroundColor = UIColor.blackColor;
+    _splitWin.windowLevel = UIWindowLevelNormal + 10; // на время открытия окно выше системного окна перехода: слайд приложения идёт строго под чёрным фоном
     // Начальное состояние анимации: первое окно на весь экран, второе чуть меньше, прозрачно и смещено к зоне сброса, разделителя нет
     CGRect fsFinal = fs.container.frame, nsFinal = ns.container.frame;
     BOOL nsOnTop = zone == PLDropZoneTop;
@@ -632,6 +666,11 @@ static UIView *PLMakeZone(NSString *symbol) {
         ns.container.alpha = 1;
         [weakSelf setDividerAlpha:1];
     } completion:nil];
+    NSUInteger levelEpoch = _epoch;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) me = weakSelf;
+        if (me && me->_epoch == levelEpoch && me->_splitWin) me->_splitWin.windowLevel = PL_SPLIT_LEVEL; // после пружины возвращаем рабочий уровень
+    });
 }
 
 // Замена одного окна при уже открытом Split: лимит двух живых сцен соблюдается (сначала выгрузка, потом создание)
@@ -687,6 +726,28 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
 }
 
+- (void)attachKeyboardPresenterWithHeight:(CGFloat)h screen:(CGSize)screen {
+    if (!_kbPresenter) {
+        id ks = PLKeyboardScene();
+        if (!ks) return;
+        id pres = PLCreatePresenter(ks, @"com.ilka.palets.keyboard");
+        UIView *v = PLPresenterView(pres);
+        if (!v) { PLDestroyPresenter(pres); return; }
+        _kbPresenter = pres; _kbView = v;
+        [_content addSubview:v];
+        PLDebugLog(@"keyboard scene %@ выведена презентером", PLSceneID(ks));
+    }
+    _kbView.frame = CGRectMake(0, screen.height - h, screen.width, h);
+    [_content bringSubviewToFront:_kbView];
+}
+
+- (void)removeKeyboardPresenter {
+    if (!_kbPresenter) return;
+    PLDestroyPresenter(_kbPresenter);
+    [_kbView removeFromSuperview];
+    _kbPresenter = nil; _kbView = nil;
+}
+
 - (void)keyboardChanged:(NSNotification *)n {
     CGRect end = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     PLDebugLog(@"keyboard frame=%@ focused=%@", NSStringFromCGRect(end), _focusedSlot.bid);
@@ -698,7 +759,9 @@ static UIView *PLMakeZone(NSString *symbol) {
     // (sceneSize, sceneInsets и pokeScene: не вызываются, иначе нижнее приложение сжимается и заливается блюром).
     // Вместо этого окно Split обрезается снизу: приложения остаются живыми и полноразмерными, а освободившиеся h pt экрана показывают клавиатуру
     if (!_splitWin || _landscape) return; // в альбоме геометрия клавиатуры другая: не трогаем
-    CGFloat clip = MIN(h, screen.height * 0.6);
+    // Сцена клавиатуры выводится тем же UIScenePresenter, что и окна приложений, в освободившуюся нижнюю зону; тогда окно не обрезается
+    if (h > 0) [self attachKeyboardPresenterWithHeight:h screen:screen]; else [self removeKeyboardPresenter];
+    CGFloat clip = _kbView ? 0 : MIN(h, screen.height * 0.6);
     if (fabs(clip - _kbClip) < 0.5) return;
     _kbClip = clip;
     NSTimeInterval dur = [n.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
@@ -1050,7 +1113,7 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Хук FBScene прогоняет через этот метод каждое обновление настроек управляемой сцены,
 // поэтому SpringBoard не может вернуть ей полный экран или отправить её в фон
 - (BOOL)isManagedScene:(id)scene { return _managed[PLSceneID(scene)] != nil; }
-- (BOOL)splitLandscape { return _landscape && _slots.count == 2; }
+- (BOOL)splitLandscape { return _landscape && _splitWin != nil; }
 
 - (BOOL)adjustSettings:(id)m forScene:(id)scene {
     PLSceneSlot *s = _managed[PLSceneID(scene)];
@@ -1365,6 +1428,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillChangeFrameNotification object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardDidShowNotification object:nil];
     [self stopMotion];
+    [self removeKeyboardPresenter];
     for (PLSceneSlot *sl in _slots) { [sl.blur removeFromSuperview]; sl.blur = nil; }
     _focusedSlot = nil; _kbHeight = 0; _kbClip = 0; _shrinkIdx = -1;
     UIWindow *w = _splitWin;
