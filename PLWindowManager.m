@@ -40,7 +40,7 @@ void PLDebugLog(NSString *format, ...) {
 
 #pragma mark - Константы
 
-#define PL_SPLIT_LEVEL   (UIWindowLevelNormal + 1)    // выше полноэкранных приложений; уровень не меняется во время показа клавиатуры
+#define PL_SPLIT_LEVEL   (UIWindowLevelNormal + 0.5)  // выше полноэкранных приложений; уровень не меняется во время показа клавиатуры
 #define PL_OVERLAY_LEVEL (UIWindowLevelNormal + 101)  // выше панели: иконка видна над всем
 
 static const CGFloat kPLGap          = 8;     // тёмный зазор между окнами
@@ -694,6 +694,20 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
 }
 
+// Один раз за сессию: все окна SpringBoard, включая внутренние и скрытые (уровень окна клавиатуры InputUI на iOS 18.2). Только чтение
+- (void)dumpAllWindowsOnce {
+    static BOOL done; if (done) return; done = YES;
+    SEL sel = NSSelectorFromString(@"allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+    if (![UIWindow respondsToSelector:sel]) { PLDebugLog(@"allWindows: селектор недоступен"); return; }
+    NSArray *all = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(UIWindow.class, sel, YES, NO);
+    if (![all isKindOfClass:NSArray.class]) return;
+    for (id w in all) {
+        if (![w isKindOfClass:UIWindow.class]) continue;
+        UIWindow *win = (UIWindow *)w;
+        PLDebugLog(@"allWindows %@ level=%.1f frame=%@ hidden=%d alpha=%.2f", NSStringFromClass(win.class), win.windowLevel, NSStringFromCGRect(win.frame), win.hidden, win.alpha);
+    }
+}
+
 - (void)keyboardChanged:(NSNotification *)n {
     CGRect end = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     PLDebugLog(@"keyboard frame=%@ focused=%@", NSStringFromCGRect(end), _focusedSlot.bid);
@@ -701,6 +715,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     BOOL visible = CGRectIntersectsRect(end, UIScreen.mainScreen.bounds) && end.size.height > 0;
     CGFloat h = visible ? end.size.height : 0;
     _kbHeight = h;
+    if (h > 0) [self dumpAllWindowsOnce];
     // Клавиатура рисуется окном InputUI под окном Split. Уровень окна не трогаем (-1 уводил Split под приложения), сцены не перестраиваем
     // (sceneSize, sceneInsets и pokeScene: не вызываются, иначе нижнее приложение сжимается и заливается блюром).
     // Вместо этого окно Split обрезается снизу: приложения остаются живыми и полноразмерными, а освободившиеся h pt экрана показывают клавиатуру
@@ -1005,8 +1020,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     UIView *v = s.presView;
     if (v) {
         CGSize sz = CGSizeEqualToSize(s.sceneSize, CGSizeZero) ? cs : s.sceneSize;
+        (void)start; // оба окна начинаются от своего начала координат: содержимое нижнего/правого окна идёт сразу от линии разделителя без пустоты
         CGPoint o = CGPointZero;
-        if (!start) o = _landscape ? CGPointMake(cs.width - sz.width, 0) : CGPointMake(0, cs.height - sz.height);
         v.autoresizingMask = UIViewAutoresizingNone; // картинка не пересчитывается контейнером: при движении разделителя её только обрезает край
         v.contentMode = UIViewContentModeTopLeft;
         v.frame = CGRectMake(o.x, o.y, sz.width, sz.height);
@@ -1123,11 +1138,12 @@ static UIView *PLMakeZone(NSString *symbol) {
         _lastSnap = hit;
         _ratio = r;
         [self applyLayout];
-        CGFloat delta = r - _panStart; // уменьшается то окно, от которого уходит разделитель
-        if (fabs(delta) > 0.01) {
-            NSInteger idx = delta > 0 ? 1 : 0;
-            if (idx != _shrinkIdx) { _shrinkIdx = idx; [self setShrinkingIndex:idx]; }
-        }
+        // Блюр по направлению пальца (а не по смещению от старта): вверх/влево уменьшается первое окно, вниз/вправо второе.
+        // В зоне |v| <= 30 pt/с остаётся прежний выбор, поэтому при развороте пальца блюр не перескакивает
+        CGPoint vel = [g velocityInView:_content];
+        CGFloat v = _landscape ? vel.x : vel.y;
+        NSInteger idx = v < -30 ? 0 : (v > 30 ? 1 : _shrinkIdx);
+        if (idx >= 0 && idx != _shrinkIdx) { _shrinkIdx = idx; [self setShrinkingIndex:idx]; }
     } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
         _draggingDivider = NO;
         [self endBlurs];
