@@ -154,21 +154,6 @@ static void PLLaunchEx(NSString *bid, BOOL suspended) {
 static void PLLaunch(NSString *bid) { PLLaunchEx(bid, NO); }
 
 
-// Возвращает передней сцене foreground после отмены перетаскивания: композитинг не должен остаться чёрным
-// Все окна SpringBoard, включая внутренние и скрытые (приватный класс-метод UIWindow). Пусто, если селектора нет
-static NSArray<UIWindow *> *PLAllWindows(void) {
-    SEL sel = NSSelectorFromString(@"allWindowsIncludingInternalWindows:onlyVisibleWindows:");
-    if (![UIWindow respondsToSelector:sel]) return @[];
-    id all = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(UIWindow.class, sel, YES, NO);
-    return [all isKindOfClass:NSArray.class] ? all : @[];
-}
-
-// Окно по имени класса: SBMedusaHostedKeyboardWindow (клавиатура), SBStatusBarWindow (часы и индикаторы)
-static UIWindow *PLWindowOfClass(NSString *className) {
-    for (id w in PLAllWindows()) if ([w isKindOfClass:UIWindow.class] && [NSStringFromClass([w class]) isEqualToString:className]) return w;
-    return nil;
-}
-
 static void PLNudgeScene(id scene) {
     id m = [[scene settings] mutableCopy];
     if (!m) return;
@@ -179,32 +164,20 @@ static void PLNudgeScene(id scene) {
 }
 
 // Параметры сцены, которыми приложение узнаёт свой размер (FBSMutableSceneSettings / UIMutableApplicationSceneSettings)
-static void PLApplySettings(id m, CGRect frame, UIEdgeInsets insets, BOOL foreground, UIInterfaceOrientation ori, BOOL keepStatusBar) {
+static void PLApplySettings(id m, CGRect frame, UIEdgeInsets insets, BOOL foreground, UIInterfaceOrientation ori) {
     SEL sf = NSSelectorFromString(@"setFrame:");
     if ([m respondsToSelector:sf]) ((void (*)(id, SEL, CGRect))objc_msgSend)(m, sf, frame);
     SEL sg = NSSelectorFromString(@"setForeground:");
     if ([m respondsToSelector:sg]) ((void (*)(id, SEL, BOOL))objc_msgSend)(m, sg, foreground);
-    // Активный статус ввода: сцена не затенена и не деактивирована, иначе клавиатура не привязывается к её полям
+    // Активный статус ввода: сцена не затенена и не деактивирована
     SEL sx = NSSelectorFromString(@"setOccluded:");
     if ([m respondsToSelector:sx]) ((void (*)(id, SEL, BOOL))objc_msgSend)(m, sx, !foreground);
     SEL sd = NSSelectorFromString(@"setDeactivationReasons:");
     if (foreground && [m respondsToSelector:sd]) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(m, sd, (NSUInteger)0);
-    // Дополнительные поля, по которым приложение отступает от выреза (только если такие сеттеры есть на этой версии iOS)
-    SEL sp = NSSelectorFromString(@"setPeripheryInsets:");
-    if ([m respondsToSelector:sp]) ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(m, sp, insets);
-    SEL sb = NSSelectorFromString(@"setStatusBarHeight:");
-    if ([m respondsToSelector:sb]) ((void (*)(id, SEL, CGFloat))objc_msgSend)(m, sb, insets.top);
     NSString *insetName = ori == UIInterfaceOrientationLandscapeLeft ? @"setSafeAreaInsetsLandscapeLeft:" :
                           ori == UIInterfaceOrientationLandscapeRight ? @"setSafeAreaInsetsLandscapeRight:" : @"setSafeAreaInsetsPortrait:";
     SEL si = NSSelectorFromString(insetName);
     if ([m respondsToSelector:si]) ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(m, si, insets);
-    // Приложение не должно прятать часы и индикаторы SpringBoard в портретной раскладке Split (YouTube просит скрыть статус-бар)
-    if (keepStatusBar) {
-        SEL sh = NSSelectorFromString(@"setStatusBarHidden:");
-        if ([m respondsToSelector:sh]) ((void (*)(id, SEL, BOOL))objc_msgSend)(m, sh, NO);
-        SEL sf2 = NSSelectorFromString(@"setForcedStatusBarStyle:");
-        if ([m respondsToSelector:sf2]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(m, sf2, 1);
-    }
     SEL so = NSSelectorFromString(@"setInterfaceOrientation:");
     if ([m respondsToSelector:so]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(m, so, ori);
 }
@@ -457,7 +430,6 @@ static UIView *PLMakeZone(NSString *symbol) {
 @property (nonatomic, assign) CGSize sceneSize;
 @property (nonatomic, assign) UIEdgeInsets sceneInsets;
 @property (nonatomic, strong, nullable) UIVisualEffectView *blur; // живёт только на время жеста разделителя
-@property (nonatomic, assign) CGSize lastPoke; // размер, который FrontBoard уже получил (для принудительной перерисовки)
 @end
 @implementation PLSceneSlot
 @end
@@ -715,23 +687,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
 }
 
-// Один раз за сессию: все окна SpringBoard, включая внутренние и скрытые (уровень окна клавиатуры InputUI на iOS 18.2). Только чтение
-// Один раз за сессию: все окна SpringBoard с уровнями (только чтение)
-- (void)dumpAllWindowsOnce {
-    static BOOL done; if (done) return; done = YES;
-    for (UIWindow *win in PLAllWindows())
-        PLDebugLog(@"allWindows %@ level=%.1f frame=%@ hidden=%d alpha=%.2f", NSStringFromClass(win.class), win.windowLevel, NSStringFromCGRect(win.frame), win.hidden, win.alpha);
-}
-
-// SBMedusaHostedKeyboardWindow (level 20, выше Split 0.5, ниже статус-бара 999) в состоянии hidden = 1 клавиатуру не рисует.
-// Только hidden/alpha: без makeKeyAndVisible и без приватных методов координатора. Скрытие возвращает исходное состояние
-- (void)setMedusaKeyboardWindowVisible:(BOOL)visible {
-    UIWindow *kb = PLWindowOfClass(@"SBMedusaHostedKeyboardWindow");
-    if (!kb) { if (visible) PLDebugLog(@"SBMedusaHostedKeyboardWindow не найдено"); return; }
-    if (visible) { kb.hidden = NO; kb.alpha = 1; PLDebugLog(@"keyboard window показано level=%.1f", kb.windowLevel); }
-    else kb.hidden = YES;
-}
-
 - (void)keyboardChanged:(NSNotification *)n {
     CGRect end = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     PLDebugLog(@"keyboard frame=%@ focused=%@", NSStringFromCGRect(end), _focusedSlot.bid);
@@ -739,8 +694,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     BOOL visible = CGRectIntersectsRect(end, UIScreen.mainScreen.bounds) && end.size.height > 0;
     CGFloat h = visible ? end.size.height : 0;
     _kbHeight = h;
-    if (h > 0) [self dumpAllWindowsOnce];
-    if (_splitWin) [self setMedusaKeyboardWindowVisible:h > 0];
     // Клавиатура рисуется окном InputUI под окном Split. Уровень окна не трогаем (-1 уводил Split под приложения), сцены не перестраиваем
     // (sceneSize, sceneInsets и pokeScene: не вызываются, иначе нижнее приложение сжимается и заливается блюром).
     // Вместо этого окно Split обрезается снизу: приложения остаются живыми и полноразмерными, а освободившиеся h pt экрана показывают клавиатуру
@@ -792,16 +745,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf awaitSceneForSlot:s epoch:ep tries:n - 1];
-    });
-}
-
-- (void)scheduleWake:(PLSceneSlot *)s after:(NSTimeInterval)delay {
-    NSUInteger ep = _epoch;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        typeof(self) me = weakSelf;
-        if (!me || me->_epoch != ep || ![me->_slots containsObject:s]) return;
-        [me wakeSlot:s];
     });
 }
 
@@ -1009,7 +952,6 @@ static UIView *PLMakeZone(NSString *symbol) {
 // Раскладка без анимации: вызывается и во время жеста
 - (void)applyLayout {
     if (!_splitWin || _slots.count != 2) return;
-    [self ensureStatusBarWindowVisible]; // портрет: часы не должны пропадать, когда сверху открыто приложение со скрытым статус-баром
     // Статус-бар: в портрете виден, в альбоме скрыт (setNeedsStatusBarAppearanceUpdate при смене состояния)
     static BOOL lastHidden; BOOL hiddenNow = _landscape;
     if (hiddenNow != lastHidden) { lastHidden = hiddenNow; UIViewController *rvc = _splitWin.rootViewController; [UIView animateWithDuration:0.25 animations:^{ [rvc setNeedsStatusBarAppearanceUpdate]; }]; }
@@ -1080,25 +1022,12 @@ static UIView *PLMakeZone(NSString *symbol) {
     [self refreshStatusBarStyle];
 }
 
-// Стиль статус-бара по верхнему окну: приложение само сообщает, нужен ли светлый текст (тёмный фон)
-// В портрете SBStatusBarWindow всегда видим: даже если верхнее приложение просит скрыть статус-бар. Троттлинг 0.5 с, чтобы не
-// перебирать все окна на каждом кадре жеста
-- (void)ensureStatusBarWindowVisible {
-    if (_landscape || !_splitWin) return;
-    static CFTimeInterval last; CFTimeInterval now = CACurrentMediaTime();
-    if (now - last < 0.5) return;
-    last = now;
-    UIWindow *sb = PLWindowOfClass(@"SBStatusBarWindow");
-    if (sb && (sb.hidden || sb.alpha < 1)) { sb.hidden = NO; sb.alpha = 1; PLDebugLog(@"statusBarWindow возвращён"); }
-}
-
 - (void)refreshStatusBarStyle {
     if (_slots.count != 2 || !_splitWin) return;
     // Зона выреза iPhone 11 всегда чёрная (фон окна Split), поэтому в портрете часы и индикаторы всегда белые.
     // Стиль приложения (clientSettings.statusBarStyle) не учитывается: DarkContent давал чёрное на чёрном. В альбоме статус-бар скрыт
     PLWMRootViewController *vc = (PLWMRootViewController *)_splitWin.rootViewController;
     if (vc.barStyle != UIStatusBarStyleLightContent) { vc.barStyle = UIStatusBarStyleLightContent; [vc setNeedsStatusBarAppearanceUpdate]; }
-    [self ensureStatusBarWindowVisible];
 }
 
 // Внешние края окон плоские (у статус-бара и Home Bar нет чёрных углов), скруглён только край у разделителя
@@ -1116,7 +1045,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     if (!m) return;
     [self adjustSettings:m forScene:s.scene]; // хук FBScene применяет то же самое
     [s.scene updateSettings:m withTransitionContext:nil completion:nil];
-    s.lastPoke = s.sceneSize;
 }
 
 // Хук FBScene прогоняет через этот метод каждое обновление настроек управляемой сцены,
@@ -1133,7 +1061,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         BOOL fg = ((BOOL (*)(id, SEL))objc_msgSend)(m, gf), oc = ((BOOL (*)(id, SEL))objc_msgSend)(m, go);
         if ((!fg || oc) && !_lockHidden) PLDebugLog(@"intercept %@ fg=%d occ=%d -> force fg=1 occ=0", s.bid, fg, oc);
     }
-    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width, s.sceneSize.height), s.sceneInsets, !_lockHidden, [self sceneOrientation], !_landscape); // при блокировке foreground не форсируем
+    PLApplySettings(m, CGRectMake(0, 0, s.sceneSize.width, s.sceneSize.height), s.sceneInsets, !_lockHidden, [self sceneOrientation]); // при блокировке foreground не форсируем
     return YES;
 }
 
@@ -1146,7 +1074,7 @@ static UIView *PLMakeZone(NSString *symbol) {
         id m = [[scene settings] mutableCopy];
         if (m) {
             CGSize full = _landscape ? _logical : UIScreen.mainScreen.bounds.size; // сцена возвращается в размер текущей ориентации
-            PLApplySettings(m, CGRectMake(0, 0, full.width, full.height), _ins, fg, [self realOrientation], NO);
+            PLApplySettings(m, CGRectMake(0, 0, full.width, full.height), _ins, fg, [self realOrientation]);
             [scene updateSettings:m withTransitionContext:nil completion:nil];
         }
     }
@@ -1353,16 +1281,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     [self pokeScene:s];
 }
 
-// Принудительное пробуждение сцены: деактивация и активация презентера + свежие настройки foreground и frame
-- (void)wakeSlot:(PLSceneSlot *)s {
-    if (!s.scene) return;
-    PLDebugLog(@"wakeSlot %@ scene=%@", s.bid, PLSceneID(s.scene));
-    // Презентер НЕ пересоздаётся: уничтожение отвязывает живой IOSurface, и до первого нового кадра окно было бы чёрным.
-    // Остаётся один стабильный презентер на слот; обновляются только активация и настройки сцены
-    PLCall(s.presenter, @"activate");
-    [self pokeScene:s];
-}
-
 // Мгновенный снимок первого окна держится поверх, пока SpringBoard переключает передний план на второе приложение
 // Матовая карточка с иконкой приложения внутри контейнера слота: следует за его размером при любой раскладке
 - (UIView *)addShieldCardToSlot:(PLSceneSlot *)s {
@@ -1387,7 +1305,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLSceneSlot *first = _shieldSlot; UIView *shield = _shield;
     if (!first || !shield) return;
     _shield = nil; _shieldSlot = nil;
-    // Никаких повторных wakeSlot: серия пробуждений заставляла окна дёргаться и мерцать. Карточка просто растворяется
+    // Карточка просто растворяется: повторных пробуждений сцены нет, они заставляли окна мерцать
     NSUInteger ep = _epoch;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1433,7 +1351,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     }];
 }
 - (void)setDividerAlpha:(CGFloat)a { _divider.alpha = a; }
-- (BOOL)landscapeFlag { return _landscape; }
 
 - (void)dismissSplitAnimated:(BOOL)animated {
     if (!_splitWin) return;
