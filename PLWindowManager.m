@@ -154,27 +154,6 @@ static void PLLaunchEx(NSString *bid, BOOL suspended) {
 static void PLLaunch(NSString *bid) { PLLaunchEx(bid, NO); }
 
 
-// Сцена клавиатуры в FrontBoard (идентификатор с InputUI / TextInput / Keyboard). Идентификаторы всех сцен один раз пишутся в лог
-static id PLKeyboardScene(void) {
-    Class cls = objc_getClass("FBSceneManager");
-    id mgr = [cls respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedInstance)) : nil;
-    SEL each = NSSelectorFromString(@"enumerateScenesWithBlock:");
-    if (![mgr respondsToSelector:each]) return nil;
-    static BOOL logged;
-    NSMutableArray<NSString *> *ids = logged ? nil : [NSMutableArray array];
-    __block id found = nil;
-    void (^check)(id, BOOL *) = ^(id scene, BOOL *stop) {
-        NSString *sid = PLSceneID(scene);
-        if (!sid) return;
-        [ids addObject:sid];
-        NSString *l = sid.lowercaseString;
-        if (!found && ([l containsString:@"inputui"] || [l containsString:@"textinput"] || [l containsString:@"keyboard"])) found = scene;
-    };
-    ((void (*)(id, SEL, id))objc_msgSend)(mgr, each, check);
-    if (ids) { logged = YES; PLDebugLog(@"scenes: %@", [ids componentsJoinedByString:@", "]); }
-    return found;
-}
-
 // Возвращает передней сцене foreground после отмены перетаскивания: композитинг не должен остаться чёрным
 static void PLNudgeScene(id scene) {
     id m = [[scene settings] mutableCopy];
@@ -500,8 +479,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     CGFloat _kbHeight;
     CGFloat _kbClip;                 // на сколько снизу обрезано окно Split, чтобы открыть клавиатуру InputUI
     NSInteger _shrinkIdx;            // какое окно сейчас уменьшается (блюр)
-    id _kbPresenter;                 // презентер сцены клавиатуры (InputUI), пока клавиатура на экране
-    UIView *_kbView;
     CFTimeInterval _unlockGraceUntil; // после разблокировки Split не закрывается: PLFrontBundleID() на миг возвращает nil
     NSUInteger _unlockSeq;           // уникальные идентификаторы презентеров, пересозданных при разблокировке
     // Датчик ориентации: живёт только пока открыт Split и не заблокирован экран
@@ -509,7 +486,7 @@ static UIView *PLMakeZone(NSString *symbol) {
     double _lpX, _lpY, _lpZ;         // сглаженный вектор гравитации
     UIInterfaceOrientation _sensorOri;
     CGFloat _ratio, _panStart, _lastSnap;
-    BOOL _swapping, _closing, _lockHidden, _draggingDivider, _sbHidden;
+    BOOL _swapping, _closing, _lockHidden, _draggingDivider;
     UIView *_shield;            // матовая карточка поверх первого окна на время запуска второго
     PLSceneSlot *_shieldSlot;
     NSUInteger _epoch; // инвалидирует отложенные ожидания сцены при закрытии Split
@@ -727,34 +704,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     PLDebugLog(@"tap focus %@ scene=%@", s.bid, PLSceneID(s.scene));
 }
 
-- (void)attachKeyboardPresenterWithHeight:(CGFloat)h screen:(CGSize)screen {
-    if (!_kbPresenter) {
-        id ks = PLKeyboardScene();
-        if (!ks) return;
-        id pres = PLCreatePresenter(ks, @"com.ilka.palets.keyboard");
-        UIView *v = PLPresenterView(pres);
-        if (!v) { PLDestroyPresenter(pres); return; }
-        _kbPresenter = pres; _kbView = v;
-        [_content addSubview:v];
-        // Сцена клавиатуры сама по себе в foreground = NO / occluded = YES / нулевой frame: её картинка пустая. Те же настройки, что и приложениям
-        id km = [[ks settings] mutableCopy];
-        if (km) {
-            PLApplySettings(km, CGRectMake(0, 0, screen.width, screen.height), UIEdgeInsetsZero, YES, UIInterfaceOrientationPortrait);
-            [ks updateSettings:km withTransitionContext:nil completion:nil];
-        }
-        PLDebugLog(@"keyboard scene %@ выведена презентером", PLSceneID(ks));
-    }
-    _kbView.frame = CGRectMake(0, screen.height - h, screen.width, h);
-    [_content bringSubviewToFront:_kbView];
-}
-
-- (void)removeKeyboardPresenter {
-    if (!_kbPresenter) return;
-    PLDestroyPresenter(_kbPresenter);
-    [_kbView removeFromSuperview];
-    _kbPresenter = nil; _kbView = nil;
-}
-
 - (void)keyboardChanged:(NSNotification *)n {
     CGRect end = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     PLDebugLog(@"keyboard frame=%@ focused=%@", NSStringFromCGRect(end), _focusedSlot.bid);
@@ -765,11 +714,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     // Клавиатура рисуется окном InputUI под окном Split. Уровень окна не трогаем (-1 уводил Split под приложения), сцены не перестраиваем
     // (sceneSize, sceneInsets и pokeScene: не вызываются, иначе нижнее приложение сжимается и заливается блюром).
     // Вместо этого окно Split обрезается снизу: приложения остаются живыми и полноразмерными, а освободившиеся h pt экрана показывают клавиатуру
-    if (_landscape) [self removeKeyboardPresenter]; // в альбоме геометрия клавиатуры другая: портретный презентер не оставляем
-    if (!_splitWin || _landscape) return;
-    // Сцена клавиатуры выводится тем же UIScenePresenter, что и окна приложений, в освободившуюся нижнюю зону; тогда окно не обрезается
-    if (h > 0) [self attachKeyboardPresenterWithHeight:h screen:screen]; else [self removeKeyboardPresenter];
-    CGFloat clip = _kbView ? 0 : MIN(h, screen.height * 0.6);
+    if (!_splitWin || _landscape) return; // в альбоме геометрия клавиатуры другая: не трогаем
+    CGFloat clip = MIN(h, screen.height * 0.6);
     if (fabs(clip - _kbClip) < 0.5) return;
     _kbClip = clip;
     NSTimeInterval dur = [n.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
@@ -929,7 +875,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     _content.frame = CGRectMake(0, 0, wb.width, wb.height); // всегда полный размер, окно лишь обрезает его снизу
     _landscape = wb.width > wb.height;
     _logical = wb;
-    if (_landscape) [self removeKeyboardPresenter]; // поворот в альбом: презентер клавиатуры с портретными координатами снимается
     if (_landscape) {
         UIInterfaceOrientation o = _splitWin.windowScene.interfaceOrientation;
         if (UIInterfaceOrientationIsLandscape(o)) _ori = o;
@@ -945,8 +890,6 @@ static UIView *PLMakeZone(NSString *symbol) {
         _ins = _safe;
         [_splitWin.rootViewController setNeedsStatusBarAppearanceUpdate]; // возврат в портрет: часы возвращаются, светлый стиль подтверждается
     }
-    // Публичный UIApplication.setStatusBarHidden: (deprecated, но работает в SpringBoard): боковые часы в альбоме скрываются, в портрете возвращаются
-    if (_landscape != _sbHidden) { _sbHidden = _landscape; [UIApplication.sharedApplication setStatusBarHidden:_landscape withAnimation:UIStatusBarAnimationFade]; }
     PLDebugLog(@"metrics ori=%ld winBounds=%@ landscape=%d ins=%@", (long)_ori, NSStringFromCGSize(wb), _landscape, NSStringFromUIEdgeInsets(_ins));
     // Часы и индикаторы прячутся в альбоме и возвращаются в портрете
     UIViewController *rvc = _splitWin.rootViewController;
@@ -1045,6 +988,8 @@ static UIView *PLMakeZone(NSString *symbol) {
     _cap.center = CGPointMake(_divider.bounds.size.width * 0.5, _divider.bounds.size.height * 0.5);
     [_divider setNeedsLayout];
     [self anchorSlot:t atStart:YES]; [self anchorSlot:bm atStart:NO];
+    // Разделитель не должен остаться прозрачным после поворота или смены раскладки во время стартовой анимации (alpha = 0)
+    if (!_closing) { _divider.hidden = NO; _divider.alpha = 1; [_content bringSubviewToFront:_divider]; }
     // Вне перетягивания и смены окон картинка сцены ровно заполняет свой слот (при перетягивании её намеренно не трогаем: она только обрезается)
     if (!_draggingDivider && !_swapping) {
         for (PLSceneSlot *s in _slots) if (s.presView && CGSizeEqualToSize(s.sceneSize, s.container.bounds.size)) s.presView.frame = s.container.bounds;
@@ -1299,10 +1244,16 @@ static UIView *PLMakeZone(NSString *symbol) {
             typeof(self) me = weakSelf;
             if (me && me->_epoch == ep && [me->_slots containsObject:sl]) [me restoreSlotAfterUnlock:sl];
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((delay + 0.30) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((delay + 0.55) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [UIView animateWithDuration:0.2 animations:^{ card.alpha = 0; } completion:^(BOOL f) { [card removeFromSuperview]; }];
         });
     }
+    // Обе сцены получают свежие frame и foreground = YES уже после того, как презентеры подняты: иначе новое приложение не успевает
+    // отрисовать кадр, и после карточки виден чёрный фон. 0.18 (второй слот) + 0.25 с
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.43 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) me = weakSelf;
+        if (me && me->_epoch == ep && me->_slots.count == 2) [me commitLayout];
+    });
 }
 
 // Одно окно после сна: если система выгрузила приложение из памяти, Split не закрывается, а приложение мягко
@@ -1439,8 +1390,6 @@ static UIView *PLMakeZone(NSString *symbol) {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillChangeFrameNotification object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardDidShowNotification object:nil];
     [self stopMotion];
-    [self removeKeyboardPresenter];
-    if (_sbHidden) { _sbHidden = NO; [UIApplication.sharedApplication setStatusBarHidden:NO withAnimation:UIStatusBarAnimationNone]; } // закрытие Split возвращает статус-бар
     for (PLSceneSlot *sl in _slots) { [sl.blur removeFromSuperview]; sl.blur = nil; }
     _focusedSlot = nil; _kbHeight = 0; _kbClip = 0; _shrinkIdx = -1;
     UIWindow *w = _splitWin;
