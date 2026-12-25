@@ -1,6 +1,6 @@
 Package: com.ilka.palets
 Name: Palets
-Version: 0.1.0
+Version: 0.2.0
 Architecture: iphoneos-arm64
 Description: Edge app panel with glass Split View and floating windows
 Maintainer: ilka
